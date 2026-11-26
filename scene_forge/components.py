@@ -227,8 +227,9 @@ def _timber_frame(width: float, depth: float, height: float, base_z: float) -> l
         for sy in (-1, 1):
             out.append(_box(sx * (w / 2 - 0.02), sy * (d / 2 - 0.02), bz + h / 2,
                             0.24, 0.24, h, "wood", "转角木柱", "foot"))
-    # girts: one per storey plus a low band under the sills
-    levels = [bz + 0.52]
+    # girts: one per storey. A low band at 0.5 m reads as a loose plank lying
+    # on the snow from a 3/4 camera, so the plinth is the only low horizontal.
+    levels = []
     bays = max(1, round(h / 3.3))
     for k in range(1, bays + 1):
         levels.append(bz + h * k / bays - 0.09)

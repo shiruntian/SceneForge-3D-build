@@ -1,0 +1,3095 @@
+"""SceneForge Blender worker.
+
+One script, four modes, always driven headless from the app:
+
+    blender -b -P sf_blender.py -- --mode blockout --plan plan.json --out x.blend --render y.png
+    blender -b -P sf_blender.py -- --mode model   --spec spec.json --out-dir models --preview p.png
+    blender -b -P sf_blender.py -- --mode part    --spec spec.json --out-dir parts  --preview p.png
+    blender -b -P sf_blender.py -- --mode integrate --manifest m.json --out-dir integrated --render-views 2
+
+Every mode prints a single line "REPORT_JSON:{...}" as its contract, the same
+convention the 3d-pipeline uses, so the app never has to parse Blender chatter.
+"""
+import bmesh
+import bpy
+import json
+import math
+import os
+import random
+import sys
+import time
+import traceback
+
+import mathutils
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+# the app package lives two levels up; reuse its naming rules instead of
+# inventing a second sanitiser that drifts from the manifest/UE side
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+try:
+    from scene_forge import components, scatter
+except Exception:  # noqa: BLE001
+    components = None
+
+try:
+    from scene_forge.naming import safe_name, unique_name
+except Exception:  # noqa: BLE001 - Blender can still run the script standalone
+    import re as _re
+
+    def safe_name(text, fallback="obj", maxlen=48):
+        out = _re.sub(r"[^A-Za-z0-9_-]+", "_", str(text or "")).strip("_-")
+        out = _re.sub(r"_{2,}", "_", out)
+        if not out:
+            return fallback
+        return ("n" + out if out[0].isdigit() else out)[:maxlen]
+
+    def unique_name(text, used, fallback="obj", maxlen=48, start=2):
+        base = safe_name(text, fallback, maxlen)
+        name, index = base, start
+        while name.lower() in used:
+            name = "%s_%d" % (base, index)
+            index += 1
+        used.add(name.lower())
+        return name
+
+BLOCK_COLOR = (0.87, 0.87, 0.86, 1.0)
+GROUND_COLOR = (0.16, 0.17, 0.16, 1.0)
+
+SURFACE_WORDS = (
+    ("water", ("河", "湖", "水", "溪", "海", "池塘", "运河")),
+    ("road", ("路", "街", "道", "径", "巷", "车道", "桥面")),
+    ("paving", ("铺地", "广场", "石板", "地砖", "平台面", "庭院")),
+    ("grass", ("草", "草地", "草坪", "绿地", "苔", "野地")),
+    ("sand", ("沙", "沙漠", "沙滩", "碎石地", "荒滩")),
+)
+
+
+def surface_kind(label: str) -> str | None:
+    text = str(label or "")
+    for kind, words in SURFACE_WORDS:
+        if any(w in text for w in words):
+            return kind
+    return None
+
+
+MATERIAL_RGB = {
+    "stone": (0.52, 0.51, 0.49),
+    "moss": (0.34, 0.44, 0.26),
+    "wood": (0.35, 0.24, 0.14),
+    "metal": (0.42, 0.44, 0.47),
+    "plaster": (0.78, 0.75, 0.69),
+    "sand": (0.68, 0.58, 0.43),
+    "foliage": (0.34, 0.48, 0.26),
+    "tile": (0.45, 0.45, 0.43),
+    "water": (0.10, 0.26, 0.34),
+    "grass": (0.26, 0.40, 0.22),
+    "asphalt": (0.24, 0.24, 0.25),
+}
+
+MATERIAL_ROUGH = {
+    "stone": 0.92,
+    "moss": 1.0,
+    "wood": 0.78,
+    "metal": 0.32,
+    "plaster": 0.85,
+    "sand": 1.0,
+    "foliage": 0.95,
+    "tile": 0.55,
+}
+
+
+# --------------------------------------------------------------------- utils
+def parse_args():
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1:]
+    else:
+        argv = []
+    args = {}
+    key = None
+    for token in argv:
+        if token.startswith("--"):
+            key = token[2:]
+            args[key] = True
+        elif key:
+            args[key] = token
+            key = None
+    return args
+
+
+def read_json(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+
+
+def report(payload):
+    print("REPORT_JSON:" + json.dumps(payload, ensure_ascii=False))
+
+
+def reset_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def ensure_dirs(*paths):
+    for p in paths:
+        if p:
+            os.makedirs(p, exist_ok=True)
+
+
+# ----------------------------------------------------------------- materials
+def load_texture(texture_dir, kind):
+    if not texture_dir or not kind:
+        return None
+    path = os.path.join(texture_dir, kind + ".png")
+    if not os.path.isfile(path):
+        return None
+    try:
+        return bpy.data.images.load(path, check_existing=True)
+    except Exception:
+        return None
+
+
+NOISE_SCALE = {
+    "wood": 26.0, "stone": 11.0, "concrete": 8.0, "metal": 60.0,
+    "glass": 5.0, "sand": 34.0, "moss": 18.0, "foliage": 22.0, "fabric": 40.0,
+}
+
+
+def add_surface_detail(mat, kind, rough):
+    """Procedural micro-detail: without it every surface reads as moulded
+    plastic, which is most of the 'handmade' look."""
+    try:
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        bsdf = nodes.get("Principled BSDF")
+        if bsdf is None:
+            return mat
+        scale = NOISE_SCALE.get(kind, 16.0)
+        coord = nodes.new("ShaderNodeTexCoord")
+        coord.location = (-900, -260)
+
+        grain = nodes.new("ShaderNodeTexNoise")
+        grain.location = (-700, -160)
+        grain.inputs["Scale"].default_value = scale
+        grain.inputs["Detail"].default_value = 6.0
+        grain.inputs["Roughness"].default_value = 0.62
+        links.new(coord.outputs["Object"], grain.inputs["Vector"])
+
+        bump = nodes.new("ShaderNodeBump")
+        bump.location = (-380, -240)
+        bump.inputs["Strength"].default_value = 0.28 if kind != "glass" else 0.05
+        bump.inputs["Distance"].default_value = 0.012
+        links.new(grain.outputs["Fac"], bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+        # roughness breakup keeps highlights from looking uniform
+        ramp = nodes.new("ShaderNodeValToRGB")
+        ramp.location = (-700, 40)
+        ramp.color_ramp.elements[0].position = 0.32
+        ramp.color_ramp.elements[0].color = (max(0.05, rough - 0.14),) * 3 + (1.0,)
+        ramp.color_ramp.elements[1].position = 0.78
+        ramp.color_ramp.elements[1].color = (min(0.98, rough + 0.12),) * 3 + (1.0,)
+        links.new(grain.outputs["Fac"], ramp.inputs["Fac"])
+        links.new(ramp.outputs["Color"], bsdf.inputs["Roughness"])
+        return mat
+    except Exception as exc:  # noqa: BLE001
+        print("add_surface_detail failed:", exc)
+        return mat
+
+
+PBR_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "textures", "pbr")
+PBR_FOLDER = {
+    "plaster": "plaster", "stone": "concrete", "concrete": "concrete", "wood": "wood",
+    "roof": "roof", "metal": "metal", "snow": "snow", "tile": "concrete", "glass": "",
+    "sand": "", "moss": "", "foliage": "",
+}
+PBR_TILE_M = {"plaster": 3.0, "concrete": 2.5, "wood": 1.5, "roof": 1.2, "metal": 1.0, "snow": 13.0}
+# per-kind tiling warp: large outdoor surfaces need the most break-up
+PBR_WARP_SCALE = {"snow": 0.35, "concrete": 0.5, "stone": 0.5, "plaster": 0.8, "roof": 1.6}
+PBR_WARP_AMOUNT = {"snow": 0.16, "concrete": 0.1, "stone": 0.1, "plaster": 0.04, "roof": 0.03}
+
+
+def pbr_maps(kind: str) -> tuple[str, str, str] | None:
+    """Real CC0 PBR sets (Poly Haven) beat any procedural noise for looks, and
+    object-space mapping means no UV unwrap is needed."""
+    folder = PBR_FOLDER.get(kind or "", "")
+    if not folder:
+        return None
+    base = os.path.join(PBR_ROOT, folder)
+    paths = (
+        os.path.join(base, f"{folder}_diff.png"),
+        os.path.join(base, f"{folder}_nor.png"),
+        os.path.join(base, f"{folder}_rough.png"),
+    )
+    return paths if all(os.path.isfile(p) for p in paths) else None
+
+
+def ensure_metric_uv(obj, cube_size=1.0):
+    """Object-space mapping collapses to stripes on vertical faces (X or Y is
+    constant there), so every surface gets metric UVs instead: one UV unit is
+    one metre, which makes the tile scale below meaningful on all six sides."""
+    if obj is None or obj.type != "MESH":
+        return False
+    try:
+        if not obj.data.uv_layers:
+            obj.data.uv_layers.new(name="UVMap")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.cube_project(cube_size=cube_size, correct_aspect=True, scale_to_bounds=False)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        obj.select_set(False)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("uv unwrap failed:", obj.name, exc)
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+        return False
+
+
+def apply_pbr(mat, kind: str, tint=None) -> bool:
+    maps = pbr_maps(kind)
+    if not maps:
+        return False
+    try:
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        bsdf = nodes.get("Principled BSDF")
+        if bsdf is None:
+            return False
+        diff = bpy.data.images.load(maps[0], check_existing=True)
+        nor = bpy.data.images.load(maps[1], check_existing=True)
+        rough = bpy.data.images.load(maps[2], check_existing=True)
+        coord = nodes.new("ShaderNodeTexCoord")
+        mapping = nodes.new("ShaderNodeMapping")
+        scale = 1.0 / float(PBR_TILE_M.get(kind, 2.0))
+        mapping.inputs["Scale"].default_value = (scale, scale, scale)
+        # a low-frequency warp hides the grid that plain tiling leaves on large
+        # surfaces such as a snow field or a concrete floor
+        warp = nodes.new("ShaderNodeTexNoise")
+        warp.noise_dimensions = "3D"
+        warp.inputs["Scale"].default_value = float(PBR_WARP_SCALE.get(kind, 0.9))
+        warp.inputs["Detail"].default_value = 2.0
+        warp.location = (-820, -520)
+        warp_amount = nodes.new("ShaderNodeVectorMath")
+        warp_amount.operation = "SCALE"
+        warp_amount.inputs["Scale"].default_value = float(PBR_WARP_AMOUNT.get(kind, 0.06))
+        warp_amount.location = (-640, -520)
+        links.new(coord.outputs["UV"], warp.inputs["Vector"])
+        links.new(warp.outputs["Color"], warp_amount.inputs["Vector"])
+        warp_sum = nodes.new("ShaderNodeVectorMath")
+        warp_sum.operation = "ADD"
+        warp_sum.location = (-460, -420)
+        links.new(coord.outputs["UV"], warp_sum.inputs[0])
+        links.new(warp_amount.outputs["Vector"], warp_sum.inputs[1])
+        links.new(warp_sum.outputs["Vector"], mapping.inputs["Vector"])
+
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image = diff
+        tex.location = (-520, 200)
+        links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
+        if tint:
+            # a raw scanned albedo is near white, which clips under a bright sky;
+            # multiplying by the kind's own tone keeps materials distinguishable
+            mix = nodes.new("ShaderNodeMixRGB")
+            mix.blend_type = "MULTIPLY"
+            # 0.45 left the raw scan in charge, so timber joinery came out bright
+            # orange next to pale plaster. Joinery and metalwork take the kind's
+            # own tone almost fully; masonry keeps the scan's detail.
+            mix.inputs["Fac"].default_value = 0.88 if str(kind) in ("wood", "metal", "roof") else 0.5
+            mix.inputs["Color2"].default_value = (tint[0], tint[1], tint[2], 1.0)
+            mix.location = (-300, 200)
+            links.new(tex.outputs["Color"], mix.inputs["Color1"])
+            links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+
+        rtex = nodes.new("ShaderNodeTexImage")
+        rtex.image = rough
+        rtex.image.colorspace_settings.name = "Non-Color"
+        rtex.location = (-520, -60)
+        links.new(mapping.outputs["Vector"], rtex.inputs["Vector"])
+        links.new(rtex.outputs["Color"], bsdf.inputs["Roughness"])
+
+        ntex = nodes.new("ShaderNodeTexImage")
+        ntex.image = nor
+        ntex.image.colorspace_settings.name = "Non-Color"
+        ntex.location = (-520, -320)
+        links.new(mapping.outputs["Vector"], ntex.inputs["Vector"])
+        nmap = nodes.new("ShaderNodeNormalMap")
+        links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+        links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("apply_pbr failed:", exc)
+        return False
+
+
+_MAT_CACHE: dict = {}
+
+
+def _add_vertex_wear(mat):
+    """Multiply whatever feeds Base Color by the "Col" attribute.
+
+    Without a colour attribute on the mesh the node reads black, so every caller
+    that enables this must bake the attribute first (see apply_aging).
+    """
+    try:
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        bsdf = nodes.get("Principled BSDF")
+        if bsdf is None:
+            return
+        socket = bsdf.inputs["Base Color"]
+        src = socket.links[0].from_socket if socket.links else None
+        vcol = nodes.new("ShaderNodeVertexColor")
+        vcol.layer_name = "Col"
+        vcol.location = (-260, 420)
+        mul = nodes.new("ShaderNodeVectorMath")
+        mul.operation = "MULTIPLY"
+        mul.location = (-60, 300)
+        if src is not None:
+            links.new(src, mul.inputs[0])
+        else:
+            col = socket.default_value
+            mul.inputs[0].default_value = (float(col[0]), float(col[1]), float(col[2]))
+        links.new(vcol.outputs["Color"], mul.inputs[1])
+        links.new(mul.outputs["Vector"], socket)
+    except Exception as exc:  # noqa: BLE001
+        print("vertex wear failed:", exc)
+
+
+_TERRAIN_MAT = {}
+
+
+def make_terrain_material(texture_dir=None):
+    """Three-layer terrain: grass / rock / snow blended by the baked masks.
+
+    Unreal cannot create a real Landscape from Python (no LandscapeEditorSubsystem
+    and no import entry point on the Landscape actor), so the mesh terrain gets
+    the part of a Landscape material that actually matters: several albedo layers
+    blended by slope and height instead of one texture multiplied by a tint.
+    """
+    key = str(texture_dir or "")
+    cached = _TERRAIN_MAT.get(key)
+    if cached is not None:
+        try:
+            cached.name
+            return cached
+        except Exception:  # noqa: BLE001
+            _TERRAIN_MAT.pop(key, None)
+    mat = bpy.data.materials.new(name="SF_terrain")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = nodes.get("Principled BSDF")
+    if bsdf is None:
+        return make_material("moss", texture_dir, role="shell")
+    grass_img = load_texture(texture_dir, "moss")
+    rock_img = load_texture(texture_dir, "stone")
+    snow_img = load_texture(texture_dir, "plaster")
+    try:
+        bsdf.inputs["Roughness"].default_value = 0.92
+        vcol = nodes.new("ShaderNodeVertexColor")
+        vcol.layer_name = "Col"
+        vcol.location = (-1200, 200)
+        sep = nodes.new("ShaderNodeSeparateRGB")
+        sep.location = (-1000, 200)
+        links.new(vcol.outputs["Color"], sep.inputs["Image"])
+
+        def image_node(image, y, tint):
+            if image is not None:
+                tex = nodes.new("ShaderNodeTexImage")
+                tex.image = image
+                tex.location = (-900, y)
+                return tex.outputs["Color"]
+            rgb = nodes.new("ShaderNodeRGB")
+            rgb.outputs[0].default_value = (*tint, 1.0)
+            rgb.location = (-900, y)
+            return rgb.outputs[0]
+
+        grass_out = image_node(grass_img, 420, (0.30, 0.42, 0.22))
+        rock_out = image_node(rock_img, 180, (0.46, 0.45, 0.43))
+        snow_out = image_node(snow_img, -60, (0.90, 0.92, 0.94))
+
+        mix_rock = nodes.new("ShaderNodeMixRGB")
+        mix_rock.blend_type = "MIX"
+        mix_rock.location = (-600, 300)
+        links.new(sep.outputs["R"], mix_rock.inputs["Fac"])
+        links.new(grass_out, mix_rock.inputs["Color1"])
+        links.new(rock_out, mix_rock.inputs["Color2"])
+
+        mix_snow = nodes.new("ShaderNodeMixRGB")
+        mix_snow.blend_type = "MIX"
+        mix_snow.location = (-380, 260)
+        links.new(sep.outputs["G"], mix_snow.inputs["Fac"])
+        links.new(mix_rock.outputs["Color"], mix_snow.inputs["Color1"])
+        links.new(snow_out, mix_snow.inputs["Color2"])
+
+        # fine break-up so a flat area does not read as one colour
+        noise = nodes.new("ShaderNodeTexNoise")
+        noise.location = (-600, -120)
+        noise.inputs["Scale"].default_value = 6.0
+        noise.inputs["Detail"].default_value = 4.0
+        mix_break = nodes.new("ShaderNodeMixRGB")
+        mix_break.blend_type = "MULTIPLY"
+        mix_break.inputs["Fac"].default_value = 0.22
+        mix_break.location = (-160, 240)
+        links.new(mix_snow.outputs["Color"], mix_break.inputs["Color1"])
+        links.new(noise.outputs["Color"], mix_break.inputs["Color2"])
+        links.new(mix_break.outputs["Color"], bsdf.inputs["Base Color"])
+        mat.diffuse_color = (0.36, 0.40, 0.28, 1.0)
+    except Exception as exc:  # noqa: BLE001
+        print("terrain material failed:", exc)
+    _TERRAIN_MAT[key] = mat
+    return mat
+
+
+def make_material(kind, texture_dir=None, name_prefix="SF", role="trim"):
+    """Materials are shared: a facade now emits hundreds of small parts, and one
+    fresh node tree + three PBR texture loads per part turns a 5 second build
+    into minutes."""
+    key = (name_prefix, str(kind), str(role), str(texture_dir or ""))
+    cached = _MAT_CACHE.get(key)
+    if cached is not None:
+        try:
+            cached.name  # a purged datablock raises
+            return cached
+        except Exception:  # noqa: BLE001
+            _MAT_CACHE.pop(key, None)
+    mat = _build_material(kind, texture_dir, name_prefix, role)
+    _MAT_CACHE[key] = mat
+    return mat
+
+
+def _build_material(kind, texture_dir=None, name_prefix="SF", role="trim"):
+    """Build the node tree, then (for opaque surfaces) multiply in the wear layer.
+
+    The wear node has to be wired last: the base-colour socket is rewritten by
+    the PBR and fallback-texture paths, and a link made earlier is simply replaced.
+    """
+    mat = _build_material_nodes(kind, texture_dir, name_prefix, role)
+    if mat is not None and str(kind) not in ("glass", "water"):
+        _add_vertex_wear(mat)
+    return mat
+
+
+def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim"):
+    mat = bpy.data.materials.new(name=f"{name_prefix}_{kind}")
+    mat.use_nodes = True
+    rgb = MATERIAL_RGB.get(kind, MATERIAL_RGB["stone"])
+    rough = MATERIAL_ROUGH.get(kind, 0.8)
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = nodes.get("Principled BSDF")
+    if bsdf is None:
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        out = nodes.get("Material Output") or nodes.new("ShaderNodeOutputMaterial")
+        links.new(bsdf.outputs[0], out.inputs[0])
+    if kind == "water":
+        # still water: dark teal base, very low roughness so it catches the sky;
+        # no texture folder exists for water, so this branch bypasses PBR maps
+        bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.05
+        if "Metallic" in bsdf.inputs:
+            bsdf.inputs["Metallic"].default_value = 0.0
+        if "Specular IOR Level" in bsdf.inputs:
+            bsdf.inputs["Specular IOR Level"].default_value = 0.85
+        elif "Specular" in bsdf.inputs:
+            bsdf.inputs["Specular"].default_value = 0.85
+        if "IOR" in bsdf.inputs:
+            bsdf.inputs["IOR"].default_value = 1.33
+        mat.diffuse_color = (*rgb, 1.0)
+        return mat
+    if kind == "glass":
+        # an opaque "glass" pane reads as a wall filling the opening, which is
+        # exactly what the boolean cut is supposed to avoid
+        bsdf.inputs["Base Color"].default_value = (0.62, 0.74, 0.8, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.06
+        if "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = 0.16
+        if "IOR" in bsdf.inputs:
+            bsdf.inputs["IOR"].default_value = 1.45
+        for attr, value in (("blend_method", "BLEND"), ("show_transparent_back", False),
+                            ("use_backface_culling", True), ("surface_render_method", "BLENDED")):
+            try:
+                setattr(mat, attr, value)
+            except Exception:
+                pass
+        mat.diffuse_color = (0.62, 0.74, 0.8, 0.22)
+        return mat
+    bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
+    bsdf.inputs["Roughness"].default_value = rough
+    if "Metallic" in bsdf.inputs:
+        bsdf.inputs["Metallic"].default_value = 0.55 if kind == "metal" else 0.0
+    pbr_kind = "plaster" if (role == "shell" and kind not in ("roof", "snow", "metal")) else kind
+    if apply_pbr(mat, pbr_kind, tint=rgb):
+        mat.diffuse_color = (*rgb, 1.0)
+        return mat
+    image = load_texture(texture_dir, "plaster" if role == "shell" and kind not in SHELL_KINDS else kind)
+    if image is not None:
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image = image
+        tex.location = (-420, 180)
+        tex.interpolation = "Smart"
+        links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        bump = nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.18
+        bump.location = (-220, -200)
+        links.new(tex.outputs["Color"], bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    mat.diffuse_color = (*rgb, 1.0)
+    add_surface_detail(mat, "plaster" if role == "shell" else kind, rough)
+    return mat
+
+
+def make_block_material(tone=0.0):
+    mat = bpy.data.materials.new(name="SF_blockwork")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    shade = max(0.55, min(1.0, 0.88 + tone))
+    bsdf.inputs["Base Color"].default_value = (shade, shade, shade * 0.99, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.78
+    mat.diffuse_color = (shade, shade, shade * 0.99, 1.0)
+    return mat
+
+
+# ------------------------------------------------------------------ geometry
+def new_mesh_object(name):
+    mesh = bpy.data.meshes.new(name)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+# ---------------------------------------------------------------- terrain
+TERRAIN_WORDS = (
+    ("plateau", ("悬崖", "断崖", "崖", "台地", "高台", "堤岸", "土台")),
+    ("ridge", ("山脊", "峡谷", "山岭", "山脉", "远山", "背山")),
+    ("slope", ("坡道", "斜坡", "缓坡", "河岸", "斜堤")),
+    ("terrain", ("地形", "丘陵", "山坡", "起伏", "雪原", "草地", "荒原", "谷地")),
+)
+
+
+def terrain_kind(label: str, prim: str = "") -> str | None:
+    """Which terrain form a plain-language label asks for."""
+    text = str(label or "")
+    prim = (prim or "").lower()
+    if prim in ("terrain", "plateau", "ridge", "slope"):
+        return prim
+    for kind, words in TERRAIN_WORDS:
+        if any(w in text for w in words):
+            return kind
+    return None
+
+
+def _hash2(ix: int, iy: int, seed: int) -> float:
+    n = (ix * 374761393 + iy * 668265263 + (seed or 0) * 2246822519) & 0xFFFFFFFF
+    n = (n ^ (n >> 13)) * 1274126177 & 0xFFFFFFFF
+    return ((n ^ (n >> 16)) & 0xFFFF) / 65535.0
+
+
+def _value_noise(x: float, y: float, seed: int) -> float:
+    ix, iy = math.floor(x), math.floor(y)
+    fx, fy = x - ix, y - iy
+    sx = fx * fx * (3 - 2 * fx)
+    sy = fy * fy * (3 - 2 * fy)
+    v00 = _hash2(ix, iy, seed)
+    v10 = _hash2(ix + 1, iy, seed)
+    v01 = _hash2(ix, iy + 1, seed)
+    v11 = _hash2(ix + 1, iy + 1, seed)
+    v0 = v00 + (v10 - v00) * sx
+    v1 = v01 + (v11 - v01) * sx
+    return v0 + (v1 - v0) * sy
+
+
+def _fbm(u: float, v: float, seed: int, octaves: int = 4) -> float:
+    total, amp, norm, freq = 0.0, 1.0, 0.0, 1.0
+    for i in range(octaves):
+        total += amp * _value_noise(u * freq, v * freq, seed + i * 977)
+        norm += amp
+        amp *= 0.5
+        freq *= 2.0
+    return total / max(norm, 1e-6)
+
+
+def make_terrain(name, x, y, height, kind="terrain", seed=0, top_z=None, res=40):
+    """Deterministic height grid: same layout always gives the same terrain.
+
+    Stable by construction: fixed resolution cap, edges forced to zero, height
+    clamped, and no random operators, so a re-run reproduces the same mesh.
+    """
+    x = max(1.0, float(x))
+    y = max(1.0, float(y))
+    height = max(0.2, float(height))
+    top = float(top_z if top_z is not None else height)
+    res = int(max(12, min(96, res)))
+    nx = max(6, int(res * (x / max(x, y))))
+    ny = max(6, int(res * (y / max(x, y))))
+    mesh = bpy.data.meshes.new(name)
+    verts, faces = [], []
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            u = i / nx - 0.5
+            v = j / ny - 0.5
+            # edge falloff keeps terrain edges on the ground plane
+            edge = min(1.0, 2.0 - 2.0 * max(abs(u), abs(v)) * 2.0)
+            edge = max(0.0, min(1.0, edge))
+            if kind == "plateau":
+                r = max(abs(u), abs(v)) * 2.0
+                h = top * (1.0 if r < 0.62 else max(0.0, 1.0 - (r - 0.62) / 0.34) ** 1.6)
+                h *= 1.0 + 0.04 * (_fbm(u * 6, v * 6, seed, 2) - 0.5)
+            elif kind == "ridge":
+                ridge = math.exp(-((abs(u) * 3.4) ** 1.7))
+                h = top * ridge * (0.55 + 0.45 * _fbm(u * 3, v * 3, seed, 3))
+            elif kind == "slope":
+                h = top * max(0.0, min(1.0, (v + 0.5))) * edge
+            else:
+                h = height * (0.25 + 0.75 * _fbm(u * 2.2 + 11, v * 2.2 + 7, seed, 4)) * edge
+            h = max(0.0, min(h, max(height, top) * 1.15))
+            verts.append((u * x, v * y, h))
+    for j in range(ny):
+        for i in range(nx):
+            a = j * (nx + 1) + i
+            b = a + 1
+            c = a + (nx + 1)
+            d = c + 1
+            faces.append((a, b, d, c))
+    mesh.from_pydata(verts, [], faces)
+    mesh.validate()
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    for poly in mesh.polygons:
+        poly.use_smooth = True
+    obj["sf_terrain"] = kind
+    obj["sf_top"] = float(top)
+    obj["sf_params"] = {"kind": kind, "x": float(x), "y": float(y), "height": float(height),
+                        "top": float(top), "seed": int(seed or 0)}
+    return obj
+
+
+def primitive(name, prim, size, detail_seed=0):
+    """Create a primitive whose local dimensions match size = (x, y, z)."""
+    x, y, z = [max(0.04, float(v)) for v in size]
+    prim = (prim or "box").lower()
+
+    if prim in ("box", "wall", "plane"):
+        if prim == "plane":
+            z = max(0.02, z)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
+        obj = bpy.context.active_object
+        obj.name = name
+        obj.scale = (x, y, z)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        if prim == "wall":
+            obj = rough_top(obj, detail_seed)
+        return obj
+
+    if prim == "cylinder":
+        bpy.ops.mesh.primitive_cylinder_add(vertices=18, radius=1.0, depth=1.0, location=(0, 0, 0))
+        obj = bpy.context.active_object
+        obj.name = name
+        obj.scale = (x / 2.0, y / 2.0, z)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        return obj
+
+    if prim == "cone":
+        bpy.ops.mesh.primitive_cone_add(vertices=16, radius1=1.0, radius2=0.0, depth=1.0, location=(0, 0, 0))
+        obj = bpy.context.active_object
+        obj.name = name
+        obj.scale = (x / 2.0, y / 2.0, z)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        return obj
+
+    if prim == "sphere":
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=14, radius=1.0, location=(0, 0, 0))
+        obj = bpy.context.active_object
+        obj.name = name
+        obj.scale = (x / 2.0, y / 2.0, z / 2.0)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        return obj
+
+    if prim == "arch":
+        return make_arch(name, x, y, z)
+
+    if prim == "pole":
+        return make_pole(name, x, y, z)
+    if prim == "stairs":
+        return make_stairs(name, x, y, z)
+    if prim == "rail":
+        return make_rail(name, x, y, z)
+
+    if prim in ("rock", "blob"):
+        return make_rock(name, x, y, z, detail_seed)
+
+    if prim == "foliage":
+        return make_foliage(name, x, y, z, detail_seed)
+
+    # unknown primitive: fall back to a box
+    return primitive(name, "box", size, detail_seed)
+
+
+def rough_top(obj, seed=0):
+    """Break the top edge of a wall so massing does not read as CAD boxes."""
+    rng = random.Random(seed or 7)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    top_z = max(v.co.z for v in bm.verts)
+    for v in bm.verts:
+        if abs(v.co.z - top_z) < 1e-4:
+            v.co.z -= rng.uniform(0.0, 0.22) * (0.4 + 0.6 * abs(v.co.x))
+            v.co.x += rng.uniform(-0.05, 0.05)
+    bm.to_mesh(obj.data)
+    bm.free()
+    return obj
+
+
+def make_arch(name, x, y, z):
+    """Two piers plus a segmented arc — cheap, robust, no booleans."""
+    obj = new_mesh_object(name)
+    bm = bmesh.new()
+    pier_w = max(0.18, x * 0.16)
+    open_w = max(0.3, x - pier_w * 2)
+    arc_r = open_w / 2.0
+    spring = max(z * 0.45, z - arc_r - 0.02)
+    thick = max(0.1, y)
+
+    def extrude(pts):
+        verts = [bm.verts.new(p) for p in pts]
+        face = bm.faces.new(verts)
+        geom = bmesh.ops.extrude_face_region(bm, geom=[face])
+        for v in [g for g in geom["geom"] if isinstance(g, bmesh.types.BMVert)]:
+            v.co.y += thick
+
+    for sign in (-1, 1):
+        px = sign * (open_w / 2.0 + pier_w / 2.0)
+        extrude([
+            (px - pier_w / 2, -thick / 2, 0.0),
+            (px + pier_w / 2, -thick / 2, 0.0),
+            (px + pier_w / 2, -thick / 2, spring),
+            (px - pier_w / 2, -thick / 2, spring),
+        ])
+
+    seg = 10
+    inner = open_w / 2.0
+    outer = inner + pier_w
+    for i in range(seg):
+        a0 = math.pi * i / seg
+        a1 = math.pi * (i + 1) / seg
+        extrude([
+            (inner * math.cos(a0), -thick / 2, spring + inner * math.sin(a0)),
+            (inner * math.cos(a1), -thick / 2, spring + inner * math.sin(a1)),
+            (outer * math.cos(a1), -thick / 2, spring + outer * math.sin(a1)),
+            (outer * math.cos(a0), -thick / 2, spring + outer * math.sin(a0)),
+        ])
+
+    bm.normal_update()
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    return obj
+
+
+def make_rock(name, x, y, z, seed=0):
+    rng = random.Random((seed or 3) * 31 + 7)
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=1.0, location=(0, 0, 0))
+    obj = bpy.context.active_object
+    obj.name = name
+    obj.scale = (x / 2.0, y / 2.0, z / 2.0)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    for v in bm.verts:
+        v.co *= rng.uniform(0.78, 1.12)
+        v.co.z = max(v.co.z, -z / 2.0)
+    bm.to_mesh(obj.data)
+    bm.free()
+    bpy.ops.object.shade_flat()
+    return obj
+
+
+def make_foliage(name, x, y, z, seed=0):
+    rng = random.Random((seed or 5) * 17 + 3)
+    root = new_mesh_object(name)
+    parts = []
+    trunk_h = z * 0.30
+    bpy.ops.mesh.primitive_cylinder_add(vertices=10, radius=min(x, y) * 0.16, depth=trunk_h,
+                                        location=(0, 0, trunk_h / 2))
+    trunk = bpy.context.active_object
+    trunk.name = name + "_trunk"
+    parts.append(trunk)
+    clusters = 5 if z > 2.6 else 4
+    for i in range(clusters):
+        # crowns that start low and stay wide read as foliage; a narrow stack on
+        # a long bare trunk reads as a lollipop
+        cz = trunk_h * 0.55 + (z - trunk_h * 0.55) * (0.08 + 0.74 * i / max(clusters - 1, 1))
+        rad = max(0.3, x * (0.46 - 0.055 * i) * rng.uniform(0.92, 1.12))
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=rad,
+                                              location=(rng.uniform(-x * 0.18, x * 0.18),
+                                                        rng.uniform(-y * 0.18, y * 0.18), cz))
+        blob = bpy.context.active_object
+        blob.name = f"{name}_crown{i}"
+        blob.scale = (1.0, 1.0, rng.uniform(0.62, 0.82))
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        for v in blob.data.vertices:
+            v.co *= rng.uniform(0.9, 1.1)
+        parts.append(blob)
+    bpy.ops.object.select_all(action="DESELECT")
+    for p in parts:
+        p.select_set(True)
+    bpy.context.view_layer.objects.active = parts[0]
+    bpy.ops.object.join()
+    joined = bpy.context.active_object
+    joined.name = name
+    return joined
+
+
+def add_interior_light(spec, look=(1.0, 0.74, 0.48), power=None):
+    """A warm lamp inside the shell: without it every window is a black hole and
+    the openings read as holes in a cardboard box."""
+    cx = float(spec.get("cx") or 0.0)
+    cy = float(spec.get("cy") or 0.0)
+    width = float(spec.get("width") or 6.0)
+    depth = float(spec.get("depth") or 6.0)
+    height = max(2.4, sum(float(z) for z in (spec.get("storeys") or [2.6])) * 0.55)
+    ldata = bpy.data.lights.new(name="SF_Interior", type="AREA")
+    ldata.energy = float(power if power is not None else max(45.0, width * depth * 4.5))
+    ldata.color = look
+    ldata.shape = "RECTANGLE"
+    ldata.size = max(1.2, width * 0.42)
+    ldata.size_y = max(1.2, depth * 0.42)
+    light = bpy.data.objects.new("SF_Interior", ldata)
+    bpy.context.scene.collection.objects.link(light)
+    light.location = (cx, cy, height)
+    return light
+
+
+def scatter_dressing(shell_specs, texture_dir, seed=0):
+    """Rocks, bushes and a distant tree line.
+
+    A single building on an empty plane reads as a product shot; a few dozen
+    cheap primitives around it give scale and depth for almost no render cost.
+    """
+    rng = random.Random((seed or 1) * 97 + 13)
+    made = []
+    stone_mat = make_material("stone", texture_dir)
+    foliage_mat = make_material("foliage", texture_dir)
+    for spec in shell_specs:
+        cx = float(spec.get("cx") or 0.0)
+        cy = float(spec.get("cy") or 0.0)
+        span = max(float(spec.get("width") or 6.0), float(spec.get("depth") or 6.0))
+        for i in range(12):
+            ang = rng.uniform(0.0, math.tau)
+            dist = rng.uniform(span * 0.75, span * 2.3)
+            sx = cx + math.cos(ang) * dist
+            sy = cy + math.sin(ang) * dist
+            size = rng.uniform(0.3, 0.85)
+            try:
+                rock = make_rock("sf_rock_%d" % i, size * 1.5, size, size * 0.8, seed=i + 1)
+                rock.location = (sx, sy, size * 0.3)
+                assign_material(rock, stone_mat)
+                made.append(rock)
+            except Exception as exc:  # noqa: BLE001
+                print("rock scatter failed:", exc)
+            # grass tufts along the base: the cheapest way to stop a wall from
+            # meeting the ground with a hard, empty line
+            if i % 2 == 0:
+                try:
+                    for blade in range(4):
+                        h = rng.uniform(0.22, 0.45)
+                        tuft = primitive("sf_grass_%d_%d" % (i, blade), "cone",
+                                         (rng.uniform(0.10, 0.18),) * 2 + (h,), i * 7 + blade)
+                        tuft.location = (
+                            sx + rng.uniform(-0.5, 0.5),
+                            sy + rng.uniform(-0.5, 0.5),
+                            h * 0.45,
+                        )
+                        assign_material(tuft, foliage_mat)
+                        made.append(tuft)
+                except Exception as exc:  # noqa: BLE001
+                    print("grass scatter failed:", exc)
+            if i % 3 == 0:
+                try:
+                    bush = make_foliage("sf_bush_%d" % i, size * 1.9, size * 1.9, size * 2.0, seed=i + 5)
+                    bush.location = (sx + 0.5, sy - 0.4, 0.0)
+                    assign_material(bush, foliage_mat)
+                    made.append(bush)
+                except Exception as exc:  # noqa: BLE001
+                    print("bush scatter failed:", exc)
+        # far tree line: silhouette value only, cheap enough to keep instant
+        for i in range(16):
+            ang = math.tau * i / 16.0 + rng.uniform(-0.07, 0.07)
+            dist = rng.uniform(span * 3.6, span * 6.2)
+            height = rng.uniform(3.6, 6.6)
+            try:
+                tree = make_foliage("sf_treeline_%d" % i, height * 0.42, height * 0.42, height, seed=i + 11)
+                tree.location = (cx + math.cos(ang) * dist, cy + math.sin(ang) * dist, 0.0)
+                assign_material(tree, foliage_mat)
+                made.append(tree)
+            except Exception as exc:  # noqa: BLE001
+                print("treeline failed:", exc)
+    return made
+
+
+def _join_block(parent, size, offset):
+    """Add a local-space block to a massing object and join it in."""
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+    blk = bpy.context.active_object
+    blk.scale = (float(size[0]), float(size[1]), float(size[2]))
+    blk.location = (float(offset[0]), float(offset[1]), float(offset[2]))
+    bpy.ops.object.transform_apply(location=True, rotation=False, scale=True)
+    bpy.ops.object.select_all(action="DESELECT")
+    blk.select_set(True)
+    parent.select_set(True)
+    bpy.context.view_layer.objects.active = parent
+    bpy.ops.object.join()
+    return bpy.context.active_object
+
+
+def hollow_shell(obj, size, label, wall=0.22, open_front=True):
+    """Rooms read as rooms only when they are hollow: floor, ceiling and walls
+    instead of one solid cube. The front wall stays open for a cutaway."""
+    try:
+        sx, sy, sz = [float(v) for v in size]
+        t = max(0.12, min(wall, min(sx, sy) * 0.08))
+        # wipe the solid block first, otherwise walls are added around a full cube
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.delete(type="VERT")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        parts = obj
+        parts = _join_block(parts, (sx * 0.96, sy * 0.96, t * 1.2), (0.0, 0.0, -sz / 2 + t * 0.6))
+        parts = _join_block(parts, (sx * 0.96, sy * 0.96, t * 1.2), (0.0, 0.0, sz / 2 - t * 0.6))
+        parts = _join_block(parts, (sx * 0.96, t, sz), (0.0, sy / 2 - t / 2, 0.0))
+        parts = _join_block(parts, (t, sy * 0.96, sz), (-sx / 2 + t / 2, 0.0, 0.0))
+        parts = _join_block(parts, (t, sy * 0.96, sz), (sx / 2 - t / 2, 0.0, 0.0))
+        if open_front:
+            parts = _join_block(parts, (sx * 0.96, t, sz * 0.18), (0.0, -sy / 2 + t / 2, -sz / 2 + sz * 0.09))
+        return parts
+    except Exception as exc:  # noqa: BLE001
+        print("hollow_shell failed:", exc)
+        return obj
+
+
+def compose_massing(obj, size, label, seed=0):
+    """A blockout block should already read as a building: plinth, stacked
+    setbacks, roof cap and an optional wing instead of one plain column."""
+    try:
+        rng = random.Random(seed)
+        x, y, z = [float(v) for v in size]
+        parts = obj
+        parts = _join_block(parts, (x * 1.06, y * 1.06, 0.28), (0.0, 0.0, -z / 2 + 0.14))
+        roof_h = 0.32
+        parts = _join_block(parts, (x * 0.92, y * 0.92, roof_h), (0.0, 0.0, z / 2 + roof_h / 2))
+        if z > 5.0:
+            upper_h = z * rng.uniform(0.28, 0.38)
+            sx = rng.uniform(0.62, 0.82)
+            sy = rng.uniform(0.62, 0.82)
+            parts = _join_block(parts, (x * sx, y * sy, upper_h), (0.0, 0.0, z / 2 - upper_h / 2))
+            if rng.random() < 0.55:
+                wing_h = z * rng.uniform(0.35, 0.55)
+                wx, wy = x * rng.uniform(0.3, 0.45), y * rng.uniform(0.35, 0.5)
+                ox = (x / 2 + wx / 2) * rng.choice((-1.0, 1.0)) * 0.9
+                parts = _join_block(parts, (wx, wy, wing_h), (ox, rng.uniform(-0.2, 0.2) * y, -z / 2 + wing_h / 2))
+        # a few punched openings so the facade is not a blank slab
+        for i in range(rng.randint(2, 4)):
+            wy = rng.uniform(0.3, 0.62)
+            parts = _join_block(
+                parts,
+                (x * 0.16, 0.18, z * 0.1),
+                ((i - 1.5) * x * 0.18, -y / 2 - 0.05, -z / 2 + z * wy),
+            )
+        return parts
+    except Exception as exc:  # noqa: BLE001
+        print("compose_massing failed:", exc)
+        return obj
+
+
+def add_storey_bands(obj, size, floors=3):
+    """Thin horizontal bands on a massing box so it reads as a multi-storey block."""
+    x, y, z = [max(0.1, float(v)) for v in size]
+    parts = [obj]
+    for i in range(1, floors):
+        fz = -z / 2 + z * i / floors
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, fz))
+        band = bpy.context.active_object
+        band.scale = (x * 1.03, y * 1.03, 0.16)
+        bpy.ops.object.transform_apply(location=True, rotation=False, scale=True)
+        parts.append(band)
+    bpy.ops.object.select_all(action="DESELECT")
+    for p in parts:
+        p.select_set(True)
+    bpy.context.view_layer.objects.active = parts[0]
+    bpy.ops.object.join()
+    joined = bpy.context.active_object
+    joined.name = obj.name
+    return joined
+
+
+def add_bevel(obj, width=0.02, segments=2, angle=40.0):
+    if obj.type != "MESH":
+        return
+    mod = obj.modifiers.new("SF_bevel", "BEVEL")
+    mod.width = max(0.004, width)
+    mod.segments = segments
+    mod.limit_method = "ANGLE"
+    mod.angle_limit = math.radians(angle)
+    try:
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception:
+        obj.modifiers.remove(mod)
+
+
+TEX_TILE_M = {
+    "wood": 1.0, "stone": 1.6, "concrete": 2.0, "metal": 1.2, "sand": 3.0,
+    "moss": 3.0, "tile": 1.2, "glass": 2.0, "fabric": 0.8, "foliage": 1.5,
+}
+
+
+SHELL_KINDS = {"plaster", "concrete", "stone"}
+
+
+def fit_uv_scale(obj, kind, role="trim"):
+    """Scale the UVs so one texture tile covers a fixed number of metres.
+    Without this, a 10 m wall and a 0.5 m rail get the same one-tile UV and
+    the wood grain turns into giant stripes."""
+    try:
+        mesh = obj.data
+        if not mesh or not mesh.uv_layers:
+            return obj
+        tile = 4.0 if role == "shell" else TEX_TILE_M.get(kind or "stone", 1.6)
+        dims = obj.dimensions
+        side = max(dims.x, dims.y, dims.z, 0.2)
+        su = max(0.5, min(6.0, max(dims.x, dims.y) / tile))
+        sv = max(0.5, min(6.0, max(side * 0.9, dims.z) / tile))
+        uvs = mesh.uv_layers.active.data
+        for d in uvs:
+            d.uv[0] *= su
+            d.uv[1] *= sv
+    except Exception as exc:  # noqa: BLE001
+        print("fit_uv_scale failed:", exc)
+    return obj
+
+
+def unwrap(obj):
+    """Metric cube projection: one UV unit is one metre, so a texture mapped with
+    scale 1/tile repeats every `tile` metres regardless of object size. Smart
+    project normalises to 0..1 and would stretch the texture across whole walls."""
+    if obj.type != "MESH":
+        return
+    try:
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.cube_project(cube_size=1.0, correct_aspect=True, scale_to_bounds=False)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        obj.select_set(False)
+    except Exception:
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+
+
+def shade(obj, smooth=True, angle=38.0):
+    if obj.type != "MESH":
+        return
+    if smooth:
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.shade_smooth()
+        # Blender 4.1 removed the auto-smooth properties in favour of a modifier
+        if hasattr(obj.data, "use_auto_smooth"):
+            obj.data.use_auto_smooth = True
+            obj.data.auto_smooth_angle = math.radians(angle)
+
+
+def assign_material(obj, mat):
+    if obj.type != "MESH":
+        return
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    for poly in obj.data.polygons:
+        poly.material_index = 0
+
+
+def place(obj, pos, rot_deg=(0, 0, 0)):
+    obj.location = (float(pos[0]), float(pos[1]), float(pos[2]))
+    obj.rotation_euler = (
+        math.radians(float(rot_deg[0])),
+        math.radians(float(rot_deg[1])),
+        math.radians(float(rot_deg[2])),
+    )
+
+
+def scene_bounds(objects):
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    lo = Vector((1e9, 1e9, 1e9))
+    hi = Vector((-1e9, -1e9, -1e9))
+    for obj in objects:
+        if obj.type != "MESH" or obj.name.startswith("SF_Ground"):
+            continue
+        for corner in obj.bound_box:
+            world = obj.matrix_world @ Vector(corner)
+            lo = Vector((min(lo[i], world[i]) for i in range(3)))
+            hi = Vector((max(hi[i], world[i]) for i in range(3)))
+    if lo.x > hi.x:
+        return Vector((-6, -6, 0)), Vector((6, 10, 4))
+    return lo, hi
+
+
+# -------------------------------------------------------------------- camera
+def _fit_distance(look_at, direction, radius, hfov, vfov, low, high, dist0):
+    """Push the camera back until the content bounding box fits the frame."""
+    dist = max(dist0, radius * 0.6)
+    for _ in range(8):
+        cam_pos = look_at + direction * dist
+        rot = (look_at - cam_pos).to_track_quat("-Z", "Y")
+        inv = rot.to_matrix().inverted()
+        worst = 0.0
+        for cx in (low.x, high.x):
+            for cy in (low.y, high.y):
+                for cz in (low.z, high.z):
+                    rel = Vector((cx, cy, cz)) - cam_pos
+                    local = inv @ rel
+                    depth = -local.z
+                    if depth <= 0.1:
+                        worst = max(worst, 2.0)
+                        continue
+                    half_w = depth * math.tan(hfov / 2.0)
+                    half_h = depth * math.tan(vfov / 2.0)
+                    worst = max(worst, abs(local.x) / max(half_w, 1e-5), abs(local.y) / max(half_h, 1e-5))
+        if worst <= 0.9:
+            return dist
+        dist *= max(1.08, min(2.5, worst * 1.08))
+    return dist
+
+
+class _SkipFit(Exception):
+    """Internal: a locked camera is not reframed by the bounds fit."""
+
+
+def make_camera_and_lights(bounds, camera_cfg=None, fov=None, mode="blockout"):
+    lo, hi = bounds
+    center = (lo + hi) * 0.5
+    diag = max((hi - lo).length, 1.5)
+    cam_cfg = camera_cfg or {}
+    authored = Vector(cam_cfg.get("position") or [0.0, -13.0, 3.0])
+    authored_look = Vector(cam_cfg.get("look_at") or [center.x, center.y, center.z])
+    authored_dist = (authored - authored_look).length
+    lo, hi = bounds
+    margin = 1.2
+    authored_inside = (
+        lo.x - margin <= authored.x <= hi.x + margin
+        and lo.y - margin <= authored.y <= hi.y + margin
+        and lo.z - margin <= authored.z <= hi.z + margin
+    )
+
+    # a locked camera is used verbatim: close-ups for QC cannot be "helpfully"
+    # reframed, and the fit below would push them back out again
+    locked = bool(cam_cfg.get("lock")) and bool(cam_cfg.get("position"))
+    if locked:
+        look_at = authored_look
+        cam_pos = authored
+        dist = max(authored_dist, 0.5)
+    # the authored camera from the planner is not trustworthy for a massing
+    # preview: always frame the whole block from a 3/4 angle instead
+    elif False and mode == "blockout" and not authored_inside and diag > 24.0:
+        # the plan authored this viewpoint on purpose (street / room): keep it
+        look_at = authored_look
+        cam_pos = authored
+        dist = max(authored_dist, diag * 0.25)
+    else:
+        look_at = Vector((center.x, center.y, max(0.2, center.z * 0.95)))
+        flat = Vector((authored.x - look_at.x, authored.y - look_at.y, 0.0))
+        if flat.length < 0.5:
+            flat = Vector((0.0, -1.0, 0.0))
+        azimuth = math.atan2(flat.x, -flat.y)
+        if mode == "blockout":
+            azimuth += math.radians(16.0)
+            elevation = math.radians(20.0)
+            # frame the bounding sphere: a fixed diag multiple clips big massing
+            radius = max((hi - lo).length / 2.0, 1.5)
+            fov_deg = fov or cam_cfg.get("fov") or 48
+            vfov = 2.0 * math.atan(math.tan(math.radians(fov_deg) / 2.0) * 9.0 / 16.0)
+            _dir = Vector((
+                math.sin(azimuth) * math.cos(elevation),
+                -math.cos(azimuth) * math.cos(elevation),
+                math.sin(elevation),
+            ))
+            dist = _fit_distance(look_at, _dir, radius, math.radians(fov_deg), vfov, lo, hi, radius * 1.6)
+        elif mode == "integrate":
+            # frame the bounding sphere so nothing is cropped regardless of layout
+            radius = max((hi - lo).length / 2.0, 1.5)
+            fov_deg = fov or cam_cfg.get("fov") or 48
+            dist = radius * 3.0
+            azimuth += math.radians(22.0)
+            elevation = math.radians(24.0)
+        else:
+            elevation = math.radians(9.0)
+            dist = diag * 1.25
+        direction = Vector(
+            (
+                math.sin(azimuth) * math.cos(elevation),
+                -math.cos(azimuth) * math.cos(elevation),
+                math.sin(elevation),
+            )
+        )
+        cam_pos = look_at + direction * dist
+
+    cam_data = bpy.data.cameras.new("SF_Camera")
+    cam = bpy.data.objects.new("SF_Camera", cam_data)
+    bpy.context.scene.collection.objects.link(cam)
+    cam.location = cam_pos
+    cam.rotation_euler = (look_at - cam_pos).to_track_quat("-Z", "Y").to_euler()
+    cam_data.lens_unit = "FOV"
+    cam_data.angle = math.radians(fov or cam_cfg.get("fov") or 48)
+    # never crop the content: push the camera back until the bounds fit
+    try:
+        if locked:
+            raise _SkipFit()
+        _look = look_at.copy()
+        _dir = (cam.location - _look)
+        if _dir.length > 0.01:
+            _dir.normalize()
+            _radius = max((hi - lo).length / 2.0, 1.0)
+            _hfov = math.radians(fov or (cam_cfg.get("fov") if isinstance(cam_cfg, dict) else None) or 48.0)
+            _vfov = 2.0 * math.atan(math.tan(_hfov / 2.0) * 9.0 / 16.0)
+            _dist = _fit_distance(_look, _dir, _radius, _hfov, _vfov, lo, hi, (cam.location - _look).length)
+            cam.location = _look + _dir * _dist
+    except _SkipFit:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        print("camera fit failed:", exc)
+    if mode == "integrate":
+        # the fit hugs the worst-corner at 90% of frame; a hero shot needs air
+        # around the building (and room for the foreground street)
+        cam.location = look_at + (cam.location - look_at) * 1.40
+    bpy.context.scene.camera = cam
+
+    # ---- lights and world (the recovered source lost this tail) -----------
+    try:
+        world = bpy.context.scene.world or bpy.data.worlds.new("SF_World")
+        bpy.context.scene.world = world
+        world.use_nodes = True
+        tree = world.node_tree
+        tree.nodes.clear()
+        out = tree.nodes.new("ShaderNodeOutputWorld")
+        bg = tree.nodes.new("ShaderNodeBackground")
+        bg.inputs["Color"].default_value = (0.32, 0.42, 0.55, 1.0)
+        bg.inputs["Strength"].default_value = 1.1
+        tree.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    except Exception as exc:  # noqa: BLE001
+        print("world failed:", exc)
+
+    try:
+        azimuth = math.atan2(cam_pos.x - center.x, -(cam_pos.y - center.y))
+        sun_data = bpy.data.lights.new("SF_Sun", "SUN")
+        sun_data.energy = 5.0
+        sun_data.angle = math.radians(3.0)
+        sun_data.color = (1.0, 0.82, 0.62)
+        sun = bpy.data.objects.new("SF_Sun", sun_data)
+        bpy.context.scene.collection.objects.link(sun)
+        # aim the key from the camera side: the old azimuth formula put the sun
+        # behind the building, so the facade the user looks at was in shadow
+        to_cam = Vector((cam_pos.x - center.x, cam_pos.y - center.y, 0.0))
+        if to_cam.length < 0.1:
+            to_cam = Vector((0.0, -1.0, 0.0))
+        to_cam.normalize()
+        sun_pos = center + to_cam * (diag * 1.2) + Vector((0.0, 0.0, diag * 1.2))
+        sun.rotation_euler = (center - sun_pos).to_track_quat("-Z", "Y").to_euler()
+        fill_data = bpy.data.lights.new("SF_Fill", "AREA")
+        fill_data.energy = max(120.0, diag * diag * 1.4)
+        fill_data.size = max(2.0, diag * 0.9)
+        fill_data.color = (0.62, 0.74, 1.0)
+        fill = bpy.data.objects.new("SF_Fill", fill_data)
+        bpy.context.scene.collection.objects.link(fill)
+        fill.location = (center.x - (cam_pos.x - center.x) * 0.4,
+                         center.y - (cam_pos.y - center.y) * 0.4,
+                         center.z + diag * 0.55)
+        fill.rotation_euler = (center - fill.location).to_track_quat("-Z", "Y").to_euler()
+        rim_data = bpy.data.lights.new("SF_Rim", "AREA")
+        rim_data.energy = max(90.0, diag * diag * 0.8)
+        rim_data.size = max(2.0, diag * 0.6)
+        rim_data.color = (1.0, 0.78, 0.55)
+        rim = bpy.data.objects.new("SF_Rim", rim_data)
+        bpy.context.scene.collection.objects.link(rim)
+        rim.location = (center.x + (cam_pos.x - center.x) * 1.1,
+                        center.y + (cam_pos.y - center.y) * 1.1,
+                        center.z + diag * 0.35)
+        rim.rotation_euler = (center - rim.location).to_track_quat("-Z", "Y").to_euler()
+    except Exception as exc:  # noqa: BLE001
+        print("lights failed:", exc)
+
+    if mode in ("integrate", "cinematic"):
+        add_fog(center, diag, cam.location, 0.0022)
+
+    cinematic = mode in ("integrate", "cinematic")
+
+
+def make_conifer(name, radius, height, seed=0):
+    """One conifer: a short trunk under stacked cone tiers (reads as a cedar)."""
+    rng = random.Random((seed or 3) * 13 + 5)
+    height = max(1.2, float(height))
+    radius = max(0.18, float(radius))
+    parts = []
+    trunk_h = height * 0.22
+    bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=radius * 0.30, depth=trunk_h,
+                                        location=(0, 0, trunk_h * 0.5))
+    trunk = bpy.context.active_object
+    trunk.name = name + "_t"
+    parts.append(trunk)
+    tiers = 4 if height > 6.0 else 3
+    for i in range(tiers):
+        frac = i / float(max(tiers - 1, 1))
+        base_z = trunk_h * (0.6 + 0.4 * frac) + (height - trunk_h) * 0.62 * frac
+        tier_r = radius * (1.0 - 0.19 * i) * rng.uniform(0.92, 1.08)
+        tier_h = (height - trunk_h) * (0.52 - 0.05 * i)
+        bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=tier_r, radius2=0.0, depth=tier_h,
+                                        location=(rng.uniform(-0.05, 0.05) * radius,
+                                                  rng.uniform(-0.05, 0.05) * radius,
+                                                  base_z + tier_h * 0.5))
+        cone = bpy.context.active_object
+        cone.name = "%s_c%d" % (name, i)
+        parts.append(cone)
+    bpy.ops.object.select_all(action="DESELECT")
+    for part in parts:
+        part.select_set(True)
+    bpy.context.view_layer.objects.active = parts[0]
+    bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    obj.name = name
+    return obj
+
+
+def build_scatter_object(name, spec, shells=None):
+    """Decompose a grove / scree field into many individual instances.
+
+    One blob for "a cedar grove" is the single worst thing image-to-3D produces,
+    so the aggregate is built as dozens of small trees or rocks instead. Geometry
+    is cheap (a few thousand faces), the silhouette is real, and each instance
+    keeps its own scale and rotation.
+    """
+    centre = spec.get("pos") or [0.0, 0.0, 0.0]
+    cx, cy = float(centre[0]), float(centre[1])
+    avoid = []
+    for shell in shells or []:
+        try:
+            avoid.append({"cx": float(shell.get("cx") or 0.0), "cy": float(shell.get("cy") or 0.0),
+                          "width": float(shell.get("width") or 0.0),
+                          "depth": float(shell.get("depth") or 0.0)})
+        except Exception:
+            continue
+    local = {"id": spec.get("id"), "label": spec.get("label"), "prim": spec.get("prim"),
+             "size": spec.get("size"), "pos": [0.0, 0.0, 0.0]}
+    moved = [{"cx": v["cx"] - cx, "cy": v["cy"] - cy, "width": v["width"], "depth": v["depth"]}
+             for v in avoid]
+    plan = scatter.plan(local, avoid=moved)
+    parts = []
+    for i, item in enumerate(plan["items"]):
+        if plan["prototype"] == "rock":
+            obj = make_rock("%s_r%d" % (name, i), item["r"] * 2.0, item["r"] * 2.0, item["h"], seed=i + 3)
+            obj.location = (item["x"], item["y"], item["h"] * 0.42)
+        else:
+            obj = make_conifer("%s_t%d" % (name, i), item["r"], item["h"], seed=i + 5)
+            obj.location = (item["x"], item["y"], 0.0)
+        try:
+            obj.rotation_euler = (0, 0, math.radians(item["rot"]))
+        except Exception:
+            pass
+        parts.append(obj)
+    if not parts:
+        return primitive(name, spec.get("prim") or "foliage", spec.get("size") or [2, 2, 4], 5)
+    bpy.ops.object.select_all(action="DESELECT")
+    for part in parts:
+        part.select_set(True)
+    bpy.context.view_layer.objects.active = parts[0]
+    bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    obj.name = name
+    obj["sf_scatter"] = {"prototype": plan["prototype"], "count": plan["count"]}
+    print("scatter:", name, plan["prototype"], plan["count"], "instances")
+    return obj
+
+
+# ===========================================================================
+# Source reconstruction (round 16). Everything below used to live only in the
+# recovered .pyc. The implementations are behaviour-compatible rewrites, not a
+# line-by-line decompile: same contract (REPORT_JSON, object tags, material
+# roles), readable source, no bytecode dependency.
+# ===========================================================================
+
+
+def png_seed(text: str) -> int:
+    """Stable 32-bit seed from a label (FNV-1a)."""
+    h = 2166136261
+    for ch in str(text or ""):
+        h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+# ------------------------------------------------------------------ imports
+def import_mesh_any(path, label="imported"):
+    """Import glb/gltf/fbx/obj/ply/stl, weld and return one mesh object."""
+    before = set(bpy.context.scene.objects)
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=path, merge_vertices=True)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=path)
+    elif ext == ".obj":
+        try:
+            bpy.ops.wm.obj_import(filepath=path)
+        except Exception:
+            bpy.ops.import_scene.obj(filepath=path)
+    elif ext == ".ply":
+        bpy.ops.wm.ply_import(filepath=path)
+    elif ext == ".stl":
+        bpy.ops.wm.stl_import(filepath=path)
+    else:
+        raise RuntimeError("unsupported mesh format: " + ext)
+    new = [o for o in bpy.context.scene.objects if o not in before and o.type == "MESH"]
+    if not new:
+        raise RuntimeError("import produced no mesh: " + os.path.basename(str(path)))
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in new:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = new[0]
+    if len(new) > 1:
+        bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    obj.name = safe_name(label or "imported")
+    # glTF is flat-shaded by default: every face becomes its own island unless
+    # the vertices are welded. The old pipeline lost 90% of a model to this.
+    try:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.remove_doubles(threshold=1e-4)
+        bpy.ops.mesh.normals_make_consistent(inside=False)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+    bpy.context.view_layer.update()
+    return obj
+
+
+def normalise_to_size(obj, size):
+    """Uniform scale to the largest planned dimension, origin at bounds, feet on Z=0."""
+    target = [max(1e-4, float(v)) for v in (size or [1, 1, 1])]
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
+    obj.location = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    max_dim = max(float(v) for v in obj.dimensions) or 1.0
+    factor = max(target) / max_dim
+    obj.scale = (factor, factor, factor)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    bpy.context.view_layer.update()
+    lo = min((obj.matrix_world @ Vector(c)).z for c in obj.bound_box)
+    obj.location.z -= lo
+    bpy.ops.object.transform_apply(location=True, rotation=False, scale=True)
+    return obj
+
+
+# ------------------------------------------------------------ shell helpers
+SHELL_LABEL_WORDS = ("楼", "建筑", "房", "墙", "屋", "塔", "仓", "殿", "店铺", "主体", "体块")
+
+
+def _is_shell_label(label):
+    text = str(label or "")
+    return any(word in text for word in SHELL_LABEL_WORDS)
+
+
+def _inside_shell(x, y, shells, margin=0.0):
+    for shell in shells or []:
+        cx = float(shell.get("cx") or 0.0)
+        cy = float(shell.get("cy") or 0.0)
+        w = float(shell.get("width") or 6.0)
+        d = float(shell.get("depth") or 6.0)
+        if abs(float(x) - cx) <= w / 2 + margin and abs(float(y) - cy) <= d / 2 + margin:
+            return True
+    return False
+
+
+def _shell_provides(label, x, y, shells, margin, source_id=""):
+    """True when the parametric shell already builds this planned object.
+
+    Matching the source id is decisive; otherwise a building-surface label
+    *inside* the footprint is still the shell's job. Returning False as soon as
+    a source id was present let the planned roof prism survive on top of the
+    parametric roof (a 12 m flat disc floating above the tiles).
+    """
+    for shell in shells or []:
+        sid = str(shell.get("source_id") or "")
+        if source_id and sid and sid == str(source_id):
+            return True
+    return _is_shell_label(label) and _inside_shell(x, y, shells, margin)
+
+
+def _smoothstep(lo, hi, value):
+    if hi <= lo:
+        return 1.0 if value >= hi else 0.0
+    t = max(0.0, min(1.0, (float(value) - float(lo)) / (float(hi) - float(lo))))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _vertex_convexity(mesh):
+    """Per-vertex convexity from the mean neighbour offset along the normal."""
+    coords = [v.co.copy() for v in mesh.vertices]
+    normals = [v.normal.copy() for v in mesh.vertices]
+    neighbours = [[] for _ in mesh.vertices]
+    for edge in mesh.edges:
+        a, b = edge.vertices
+        neighbours[a].append(b)
+        neighbours[b].append(a)
+    out = []
+    for index, vertex in enumerate(mesh.vertices):
+        normal = normals[index]
+        near = neighbours[index]
+        if not near:
+            out.append(0.0)
+            continue
+        acc = 0.0
+        for other in near[:8]:
+            acc += (coords[other] - coords[index]).dot(normal)
+        acc /= min(8, len(near))
+        out.append(max(-1.0, min(1.0, acc * 2.0)))
+    return out
+
+
+def _metric_uv_from_faces(mesh, tile=1.0):
+    """Box-projected metric UVs. Batched bmesh meshes have no UV layer at all;
+    without this every face samples one texel in Unreal."""
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+    layer = mesh.uv_layers.active
+    if layer is None:
+        return mesh
+    data = layer.data
+    scale = max(0.01, float(tile))
+    for poly in mesh.polygons:
+        n = poly.normal
+        ax = max(range(3), key=lambda i: abs(n[i]))
+        for li in poly.loop_indices:
+            co = mesh.vertices[mesh.loops[li].vertex_index].co
+            if ax == 0:
+                u, v = co.y, co.z
+            elif ax == 1:
+                u, v = co.x, co.z
+            else:
+                u, v = co.x, co.y
+            data[li].uv = (u / scale, v / scale)
+    return mesh
+
+
+def build_boxes_mesh(name, boxes, material_kind, texture_dir=None, role="trim"):
+    """Batch many oriented boxes into one mesh (the only fast way to build trim)."""
+    if not boxes:
+        return None
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    try:
+        for item in boxes:
+            size, loc = item[0], item[1]
+            rot = item[2] if len(item) > 2 else None
+            mat = Matrix.Translation(Vector(loc))
+            if rot:
+                rx, ry, rz = (float(rot[0]), float(rot[1]), float(rot[2]))
+                if rx:
+                    mat = mat @ Matrix.Rotation(math.radians(rx), 4, "X")
+                if ry:
+                    mat = mat @ Matrix.Rotation(math.radians(ry), 4, "Y")
+                if rz:
+                    mat = mat @ Matrix.Rotation(math.radians(rz), 4, "Z")
+            mat = mat @ Matrix.Diagonal(Vector(size)).to_4x4()
+            bmesh.ops.create_cube(bm, size=1.0, matrix=mat)
+    except Exception as exc:
+        print("box batch failed:", exc)
+    bm.to_mesh(mesh)
+    bm.free()
+    _metric_uv_from_faces(mesh)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.data.materials.append(make_material(material_kind, texture_dir, role=role))
+    obj["sf_role"] = str(role)
+    obj["sf_kind"] = str(material_kind)
+    return obj
+
+
+def make_roof_prism(name, cx, cy, width, depth, z0, rise, material_kind, texture_dir):
+    """Watertight gable prism: ridge along X, slopes down ±Y."""
+    w = max(0.5, float(width))
+    d = max(0.5, float(depth))
+    r = max(0.05, float(rise))
+    verts = [
+        (-w / 2, -d / 2, 0.0), (w / 2, -d / 2, 0.0),
+        (w / 2, d / 2, 0.0), (-w / 2, d / 2, 0.0),
+        (-w / 2, 0.0, r), (w / 2, 0.0, r),
+    ]
+    faces = [(0, 3, 2, 1), (0, 1, 5, 4), (3, 2, 5, 4), (0, 4, 3), (1, 2, 5)]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.validate()
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location = (float(cx), float(cy), float(z0))
+    for poly in mesh.polygons:
+        poly.use_smooth = False
+    ensure_metric_uv(obj, cube_size=1.0)
+    obj.data.materials.append(make_material(material_kind, texture_dir, role="trim"))
+    obj["sf_role"] = "roof"
+    obj["sf_kind"] = "roof"
+    return obj
+
+
+# ------------------------------------------------------------------- shell
+def _cube_object(name, size, loc, material, role, kind):
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    mat = Matrix.Translation(Vector(loc)) @ Matrix.Diagonal(Vector(size)).to_4x4()
+    bmesh.ops.create_cube(bm, size=1.0, matrix=mat)
+    bm.to_mesh(mesh)
+    bm.free()
+    _metric_uv_from_faces(mesh)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.data.materials.append(material)
+    obj["sf_role"] = str(role)
+    obj["sf_kind"] = str(kind)
+    return obj
+
+
+def _side_box(box, side, cx, cy, width, depth, wall, zbase):
+    """Component box (side space) -> world (size, loc, rot) tuple."""
+    u = float(box.get("u") or 0.0)
+    w = float(box.get("w") or 0.0)
+    h = float(box.get("h") or 0.0)
+    su = float(box.get("su") or 0.01)
+    sw = float(box.get("sw") or 0.01)
+    sh = float(box.get("sh") or 0.01)
+    pitch = float(box.get("pitch") or 0.0)
+    half_w, half_d = width / 2.0, depth / 2.0
+    if side == "foot":
+        return ((su, sw, sh), (cx + u, cy + w, zbase + h), (pitch, 0.0, 0.0))
+    if side == "back":
+        return ((su, sw, sh), (cx - u, cy - half_d + wall / 2 - w, zbase + h), (-pitch, 0.0, 180.0))
+    if side == "right":
+        return ((sw, su, sh), (cx + half_w - wall / 2 + w, cy - u, zbase + h), (pitch, 0.0, -90.0))
+    if side == "left":
+        return ((sw, su, sh), (cx - half_w + wall / 2 - w, cy + u, zbase + h), (pitch, 0.0, 90.0))
+    return ((su, sw, sh), (cx + u, cy + half_d - wall / 2 + w, zbase + h), (pitch, 0.0, 0.0))
+
+
+def _cut_openings(obj, side, openings, storey_idx, cx, cy, width, depth, wall, zbase):
+    """Boolean the real openings out of one wall slab."""
+    cutters = []
+    for op in openings:
+        if int(op.get("storey") or 0) != int(storey_idx):
+            continue
+        if str(op.get("side") or "front") != side:
+            continue
+        ow = max(0.4, float(op.get("width") or 1.0))
+        oh = max(0.4, float(op.get("height") or 1.0))
+        sill = max(0.0, float(op.get("sill") or 0.0))
+        along = float(op.get("along") or 0.0)
+        cz = zbase + sill + oh / 2
+        if side in ("front", "back"):
+            sign = 1.0 if side == "front" else -1.0
+            loc = (cx + along, cy + sign * (depth / 2 - wall / 2), cz)
+            size = (ow, wall + 0.3, oh)
+        else:
+            sign = 1.0 if side == "right" else -1.0
+            loc = (cx + sign * (width / 2 - wall / 2), cy + along, cz)
+            size = (wall + 0.3, ow, oh)
+        cutter = _cube_object("SF_hole", size, loc, make_material("stone", None), "tmp", "hole")
+        cutters.append(cutter)
+    if not cutters:
+        return obj
+    bpy.ops.object.select_all(action="DESELECT")
+    for cutter in cutters:
+        cutter.select_set(True)
+    bpy.context.view_layer.objects.active = cutters[0]
+    if len(cutters) > 1:
+        bpy.ops.object.join()
+    cutter = bpy.context.view_layer.objects.active
+    try:
+        mod = obj.modifiers.new(name="BOOLEAN", type="BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        mod.solver = "EXACT"
+        mod.object = cutter
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception as exc:  # noqa: BLE001
+        print("shell hole failed:", exc)
+    try:
+        bpy.data.objects.remove(cutter, do_unlink=True)
+    except Exception:
+        pass
+    return obj
+
+
+def build_shell(shell, texture_dir=None, shell_index=0):
+    """One parametric building: walls with real holes, slabs, roof and a facade
+    assembled from `scene_forge/components.py`.
+    """
+    if components is None:
+        raise RuntimeError("components module is unavailable")
+    made = []
+    cx = float(shell.get("cx") or 0.0)
+    cy = float(shell.get("cy") or 0.0)
+    width = max(2.0, float(shell.get("width") or 8.0))
+    depth = max(2.0, float(shell.get("depth") or 6.0))
+    wall = max(0.12, float(shell.get("wall") or 0.24))
+    base = float(shell.get("base_z") or 0.0)
+    storeys = [max(1.8, float(h)) for h in (shell.get("storeys") or [3.0])]
+    total_h = sum(storeys)
+    roof_z = base + total_h
+    style = str(shell.get("style") or "townhouse")
+    if style not in components.STYLES:
+        style = "townhouse"
+    openings = shell.get("openings") or []
+    if style == "rustic":
+        wall_kind = "wood"
+    elif style == "industrial":
+        wall_kind = "plaster"
+    else:
+        wall_kind = "stone" if shell_index % 2 else "plaster"
+    roof = str(shell.get("roof") or "gable")
+    rise = max(0.2, float(shell.get("roof_rise") or 1.2))
+    rng = random.Random(png_seed(str(shell.get("source_id") or shell_index)))
+    wall_mat = make_material(wall_kind, texture_dir, role="shell")
+    stone_mat = make_material("stone", texture_dir, role="shell")
+    batches = {}
+
+    def add_box(kind, item, role="trim"):
+        batches.setdefault((str(kind), str(role)), []).append(item)
+
+    # ---- slabs and walls ---------------------------------------------------
+    z = base
+    for storey_index, storey_h in enumerate(storeys):
+        slab = _cube_object("SLAB_%d" % storey_index, (width, depth, 0.24),
+                            (cx, cy, z - 0.12), stone_mat, "shell", "stone")
+        made.append(slab)
+        wall_specs = (
+            ("front", (width, wall, storey_h), (cx, cy + depth / 2 - wall / 2, z + storey_h / 2)),
+            ("back", (width, wall, storey_h), (cx, cy - depth / 2 + wall / 2, z + storey_h / 2)),
+            ("left", (wall, depth - 2 * wall, storey_h), (cx - width / 2 + wall / 2, cy, z + storey_h / 2)),
+            ("right", (wall, depth - 2 * wall, storey_h), (cx + width / 2 - wall / 2, cy, z + storey_h / 2)),
+        )
+        for side, size, loc in wall_specs:
+            obj = _cube_object("WALL_%d_%s" % (storey_index, side), size, loc,
+                               wall_mat, "shell", wall_kind)
+            _cut_openings(obj, side, openings, storey_index, cx, cy, width, depth, wall, z)
+            made.append(obj)
+        z += storey_h
+
+    # ---- roof --------------------------------------------------------------
+    if roof == "flat":
+        roof_obj = _cube_object("ROOF_flat", (width + 0.5, depth + 0.5, 0.2),
+                                (cx, cy, roof_z + 0.1), make_material("stone", texture_dir, role="trim"),
+                                "roof", "stone")
+        made.append(roof_obj)
+    else:
+        roof_obj = make_roof_prism("ROOF_gable", cx, cy, width + 0.5, depth + 0.5,
+                                   roof_z, rise, "roof", texture_dir)
+        made.append(roof_obj)
+
+    # ---- facade components -------------------------------------------------
+    for op in openings:
+        side = str(op.get("side") or "front")
+        idx = int(op.get("storey") or 0)
+        if idx >= len(storeys):
+            continue
+        ow = max(0.5, float(op.get("width") or 1.0))
+        oh = max(0.5, float(op.get("height") or 1.2))
+        sill = max(0.0, float(op.get("sill") or 0.0))
+        along = float(op.get("along") or 0.0)
+        zbase = base + sum(storeys[:idx]) + sill
+        seed = png_seed("%s|%s|%s|%s" % (shell_index, side, idx, along))
+        is_door = sill <= 0.05 and oh >= 1.5 and ow >= 0.8
+        boxes = components.door(style, ow, oh, wall, seed) if is_door else \
+            components.window(style, ow, oh, wall, seed)
+        for box in boxes:
+            add_box(box.get("kind") or "stone", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+        if is_door:
+            for box in components.wall_light(style, wall):
+                add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase + 0.0))
+            if rng.random() < 0.45:
+                for box in components.awning(style, ow, wall):
+                    add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+            elif rng.random() < 0.35:
+                for box in components.shop_sign(style, ow, wall):
+                    add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+        else:
+            if idx > 0 and style != "industrial" and rng.random() < 0.22:
+                for box in components.balcony(style, ow, wall, seed):
+                    add_box(box.get("kind") or "stone", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+            if rng.random() < 0.18:
+                for box in components.flower_box(style, ow, wall, seed):
+                    add_box(box.get("kind") or "wood", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+            if style == "industrial" and rng.random() < 0.18:
+                for box in components.ac_unit(style, wall, seed):
+                    add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase))
+
+    # ---- plinth, pilasters, storey bands ----------------------------------
+    for box in components.plinth(style, width, depth):
+        add_box(box.get("kind") or "stone", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+    for box in components.pilasters(style, width, depth, total_h, base):
+        add_box(box.get("kind") or "stone", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+    z = base
+    for idx, storey_h in enumerate(storeys):
+        if idx:
+            for side in ("front", "back", "left", "right"):
+                for box in components.storey_band(style, wall):
+                    add_box(box.get("kind") or "stone", _side_box(box, side, cx, cy, width, depth, wall, z))
+        z += storey_h
+    for box in components.roof_details(style, width, depth, roof_z, rise, roof != "flat"):
+        add_box(box.get("kind") or "roof", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+    if style != "industrial":
+        for box in components.chimney_stack(style, width, depth, roof_z, rise):
+            add_box(box.get("kind") or "stone", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for box in components.downpipe(total_h, u=sx * (width / 2 - 0.05), w=sy * (depth / 2 - 0.05)):
+                add_box(box.get("kind") or "metal", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+
+    # ---- batch the facade into a handful of meshes -------------------------
+    # interior glow: a dark window at dusk reads as a hole; one warm point light
+    # per bay gives the glass something to transmit
+    for lx in (-width * 0.24, width * 0.24):
+        try:
+            data = bpy.data.lights.new("SF_room_%d" % shell_index, "POINT")
+            data.energy = 38.0
+            data.color = (1.0, 0.70, 0.42)
+            data.shadow_soft_size = 0.45
+            lamp = bpy.data.objects.new("SF_room_%d" % shell_index, data)
+            lamp.location = (cx + lx, cy, base + min(2.2, total_h * 0.45))
+            bpy.context.scene.collection.objects.link(lamp)
+        except Exception as exc:  # noqa: BLE001
+            print("room light failed:", exc)
+
+    for (kind, role), boxes in batches.items():
+        try:
+            obj = build_boxes_mesh("SHELL_%d_%s" % (shell_index, kind), boxes, kind, texture_dir, role)
+            if obj is not None:
+                if kind == "glass":
+                    obj["sf_role"] = "glazing"
+                obj["sf_label"] = "窗玻璃" if kind == "glass" else "建筑线脚"
+                made.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            print("shell batch failed:", kind, exc)
+    return made
+
+
+def cut_wall_openings(placed, texture_dir=None):
+    """Walls are already booleans in build_shell; keep the hook for older paths."""
+    return placed
+
+
+def dim_axis_gap(wdim, wall, panel):
+    thin = 0 if wdim.x <= wdim.y else 1
+    return abs(panel.location[thin] - wall.location[thin])
+
+
+def make_gable_roof(placed, roof_z, footprint, texture_dir=None):
+    """Add a gable prism over a massing building (compose_massing path)."""
+    try:
+        lo, hi = footprint
+        cx = (float(lo[0]) + float(hi[0])) / 2
+        cy = (float(lo[1]) + float(hi[1])) / 2
+        width = max(1.0, float(hi[0]) - float(lo[0]))
+        depth = max(1.0, float(hi[1]) - float(lo[1]))
+        rise = max(0.8, min(width, depth) * 0.28)
+        roof = make_roof_prism("ROOF_gable", cx, cy, width + 0.4, depth + 0.4,
+                              roof_z, rise, "roof", texture_dir)
+        placed.append(roof)
+        return roof
+    except Exception as exc:  # noqa: BLE001
+        print("gable roof failed:", exc)
+        return None
+
+
+# ------------------------------------------------------- aging / AO / UV
+def _noise3(x, y, z, seed=0):
+    return (_value_noise(float(x) * 0.35 + seed, float(y) * 0.35, seed)
+            + _value_noise(float(z) * 0.4, float(x) * 0.2, seed + 7)) * 0.5
+
+
+def _hemisphere_dirs(count=6):
+    dirs = []
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(max(1, int(count))):
+        t = (i + 0.5) / max(1, int(count))
+        r = math.sqrt(max(0.0, 1.0 - t * t))
+        theta = golden * i
+        dirs.append(Vector((math.cos(theta) * r, math.sin(theta) * r, t)))
+    return dirs
+
+
+def scene_bvh():
+    verts, faces = [], []
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        base = len(verts)
+        mat = obj.matrix_world
+        verts.extend([tuple(mat @ v.co) for v in obj.data.vertices])
+        for poly in obj.data.polygons:
+            faces.append([base + i for i in poly.vertices])
+    if not faces:
+        return None
+    try:
+        return BVHTree.FromPolygons(verts, faces, all_triangles=False, epsilon=0.0)
+    except Exception as exc:  # noqa: BLE001
+        print("scene bvh failed:", exc)
+        return None
+
+
+def _ao_factor(bvh, co, normal, rays=4, reach=2.2):
+    if bvh is None:
+        return 0.9
+    try:
+        quat = normal.to_track_quat("Z", "Y")
+    except Exception:
+        return 0.9
+    origin = co + normal * 0.02
+    hits = 0
+    for direction in _hemisphere_dirs(rays):
+        world_dir = quat @ direction
+        try:
+            hit = bvh.ray_cast(origin, world_dir, reach)
+        except Exception:
+            hit = (None,)
+        if hit and hit[0] is not None:
+            hits += 1
+    return max(0.35, 1.0 - 0.7 * hits / max(1, rays))
+
+
+def _write_colors(obj, per_vertex):
+    mesh = obj.data
+    attr = mesh.color_attributes.get("Col")
+    if attr is None:
+        try:
+            attr = mesh.color_attributes.new(name="Col", type="FLOAT_COLOR", domain="CORNER")
+        except Exception:
+            return
+    for poly in mesh.polygons:
+        for li in poly.loop_indices:
+            vi = mesh.loops[li].vertex_index
+            color = per_vertex[vi] if vi < len(per_vertex) else (0.9, 0.9, 0.9)
+            attr.data[li].color = (color[0], color[1], color[2], 1.0)
+
+
+def apply_terrain_shading(obj, strength=1.0):
+    """R = rock mask (slope), G = snow mask (height), B = low-frequency variation."""
+    mesh = obj.data
+    if not mesh.vertices:
+        return obj
+    mat = obj.matrix_world
+    world = [mat @ v.co for v in mesh.vertices]
+    zs = [p.z for p in world]
+    lo, hi = min(zs), max(zs)
+    span = max(0.5, hi - lo)
+    colors = []
+    for i, vertex in enumerate(mesh.vertices):
+        normal = (mat.to_3x3() @ vertex.normal).normalized()
+        h = (world[i].z - lo) / span
+        rock = _smoothstep(0.72, 0.35, normal.z) * 0.9
+        snow = _smoothstep(0.58, 0.86, h)
+        var = 0.5 + 0.25 * _noise3(world[i].x, world[i].y, world[i].z, 3)
+        colors.append((min(1.0, rock), min(1.0, snow), max(0.0, min(1.0, var))))
+    _write_colors(obj, colors)
+    obj["sf_terrain_shaded"] = 1
+    return obj
+
+
+def apply_aging(obj, strength=1.0, tint=None, bvh=None):
+    """Bake dirt, downward shadow, edge wear and AO into a Col vertex colour.
+
+    The material multiplies base colour by this attribute, so one material can
+    serve a whole street while every building ages differently.
+    """
+    mesh = obj.data
+    if not mesh.vertices:
+        return obj
+    mat = obj.matrix_world
+    world = [mat @ v.co for v in mesh.vertices]
+    zs = [p.z for p in world]
+    lo, hi = min(zs), max(zs)
+    span = max(0.6, hi - lo)
+    convex = _vertex_convexity(mesh)
+    colors = []
+    tint = tint or (1.0, 1.0, 1.0)
+    for i, vertex in enumerate(mesh.vertices):
+        normal = (mat.to_3x3() @ vertex.normal).normalized()
+        h = (world[i].z - lo) / span
+        dirt = 0.74 + 0.22 * _smoothstep(0.0, 0.5, h)
+        dust = 1.0 - 0.10 * max(0.0, normal.z)
+        under = 1.0 - 0.12 * max(0.0, -normal.z)
+        wear = 1.0 + 0.12 * max(0.0, convex[i]) - 0.12 * max(0.0, -convex[i])
+        noise = 0.93 + 0.07 * _noise3(world[i].x, world[i].y, world[i].z, 11)
+        ao = _ao_factor(bvh, world[i], normal, rays=4)
+        shade = max(0.35, min(1.05, dirt * dust * under * wear * noise * ao))
+        shade = 1.0 - (1.0 - shade) * max(0.1, min(1.0, float(strength)))
+        colors.append((shade * tint[0], shade * tint[1], shade * tint[2]))
+    _write_colors(obj, colors)
+    obj["sf_aged"] = 1
+    return obj
+
+
+def prepare_meshes(strength=1.0, log=print):
+    bvh = scene_bvh()
+    aged = 0
+    uv = 0
+    for obj in list(bpy.context.scene.objects):
+        if obj.type != "MESH":
+            continue
+        try:
+            if not obj.data.uv_layers:
+                _metric_uv_from_faces(obj.data)
+                uv += 1
+            mats = " ".join(str(s.material.name).lower() for s in obj.material_slots if s.material)
+            if "terrain" in mats:
+                apply_terrain_shading(obj, strength)
+            elif not any(k in mats for k in ("glass", "water", "shadow", "lamp_glow")):
+                apply_aging(obj, strength, bvh=bvh)
+                aged += 1
+        except Exception as exc:  # noqa: BLE001
+            log("aging failed %s: %s" % (obj.name, exc))
+    log("prepare: %d UV, %d aged" % (uv, aged))
+    return {"uv": uv, "aged": aged}
+
+
+def merge_shell_groups(placed, texture_dir=None):
+    """Join shell/trim pieces by role: one building = a few meshes, not hundreds."""
+    for role, name, label, kind in (
+        ("shell", "SF_SHELL_0", "墙体与楼板", "shell"),
+        ("trim", "SF_TRIM_0", "建筑线脚", "trim"),
+    ):
+        group = [o for o in placed if o and o.name in bpy.data.objects and o.get("sf_role") == role]
+        if len(group) <= 1:
+            if group:
+                group[0].name = name
+                group[0]["sf_label"] = label
+                group[0]["sf_kind"] = kind
+            continue
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in group:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = group[0]
+        try:
+            bpy.ops.object.join()
+            merged = bpy.context.view_layer.objects.active
+            merged.name = name
+            merged["sf_role"] = role
+            merged["sf_kind"] = kind
+            merged["sf_label"] = label
+            _metric_uv_from_faces(merged.data)
+            placed[:] = [o for o in placed if o not in group[1:]]
+        except Exception as exc:  # noqa: BLE001
+            print("merge %s failed: %s" % (role, exc))
+    return placed
+
+
+def _avg_color(image):
+    try:
+        pixels = list(image.pixels)
+        if not pixels:
+            return (0.6, 0.6, 0.6)
+        step = max(4, len(pixels) // 4000)
+        samples = pixels[0::step]
+        n = max(1, len(samples) // 4)
+        r = sum(samples[i * 4] for i in range(n)) / n
+        g = sum(samples[i * 4 + 1] for i in range(n)) / n
+        b = sum(samples[i * 4 + 2] for i in range(n)) / n
+        return (r, g, b)
+    except Exception:
+        return (0.6, 0.6, 0.6)
+
+
+def project_front_uv(obj, image_path, name="ref"):
+    """Project the reference image from the front: AI meshes have no real UVs."""
+    try:
+        image = bpy.data.images.load(str(image_path), check_existing=True)
+    except Exception:
+        return obj
+    mesh = obj.data
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+    layer = mesh.uv_layers.active.data
+    mat = obj.matrix_world
+    pts = [mat @ v.co for v in mesh.vertices]
+    minx, maxx = min(p.x for p in pts), max(p.x for p in pts)
+    minz, maxz = min(p.z for p in pts), max(p.z for p in pts)
+    sx = max(1e-4, maxx - minx)
+    sz = max(1e-4, maxz - minz)
+    for poly in mesh.polygons:
+        for li in poly.loop_indices:
+            co = pts[mesh.loops[li].vertex_index]
+            layer[li].uv = ((co.x - minx) / sx, (co.z - minz) / sz)
+    material = make_material("plaster", None, name_prefix="SF_ref")
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    bsdf = nodes.get("Principled BSDF")
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    tex.interpolation = "Smart"
+    if bsdf:
+        links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        bsdf.inputs["Roughness"].default_value = 0.72
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+    obj["sf_ref_projected"] = 1
+    return obj
+
+
+def _is_closed(obj):
+    try:
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        boundary = [e for e in bm.edges if len(e.link_faces) == 1]
+        bm.free()
+        return not boundary
+    except Exception:
+        return False
+
+
+def solidify_voxel(obj, target_faces=20000):
+    """Close a thin/open AI mesh without destroying a good one."""
+    try:
+        if _is_closed(obj):
+            return obj
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        mod = obj.modifiers.new(name="SF_SOLID", type="SOLIDIFY")
+        mod.thickness = max(0.01, min(0.08, max(obj.dimensions) * 0.02))
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    except Exception as exc:  # noqa: BLE001
+        print("solidify failed:", exc)
+    return obj
+
+
+def keep_largest_component(obj):
+    """Drop the ground puddle that image-to-3D loves to add; keep all if split."""
+    try:
+        mesh = obj.data
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        seen = set()
+        groups = []
+        for face in bm.faces:
+            if face.index in seen:
+                continue
+            stack = [face]
+            group = []
+            while stack:
+                cur = stack.pop()
+                if cur.index in seen:
+                    continue
+                seen.add(cur.index)
+                group.append(cur)
+                for edge in cur.edges:
+                    for other in edge.link_faces:
+                        if other.index not in seen:
+                            stack.append(other)
+            groups.append(group)
+        if len(groups) > 1:
+            largest = max(groups, key=len)
+            if len(largest) / max(1, len(bm.faces)) >= 0.4:
+                drop = [f for g in groups if g is not largest for f in g]
+                bmesh.ops.delete(bm, geom=drop, context="FACES")
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.update()
+    except Exception as exc:  # noqa: BLE001
+        print("largest component failed:", exc)
+    return obj
+
+
+# ------------------------------------------------------------ surfaces
+SURFACE_MATERIAL = {
+    "water": "water", "road": "asphalt", "paving": "stone",
+    "grass": "grass", "sand": "sand",
+}
+
+
+def make_surface(name, w, d, kind, texture_dir=None, z=0.0, rot_z=0.0,
+                 center=(0.0, 0.0), terrains=None, res=8):
+    """A paved/water/grass patch as a slightly subdivided grid."""
+    width = max(0.5, float(w))
+    depth = max(0.5, float(d))
+    nx = max(2, min(24, int(float(res or 8))))
+    ny = max(2, min(24, int(float(res or 8))))
+    verts, faces = [], []
+    for iy in range(ny + 1):
+        for ix in range(nx + 1):
+            x = -width / 2 + width * ix / nx
+            y = -depth / 2 + depth * iy / ny
+            verts.append((x, y, 0.0))
+    for iy in range(ny):
+        for ix in range(nx):
+            a = iy * (nx + 1) + ix
+            faces.append((a, a + 1, a + nx + 2, a + nx + 1))
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.validate()
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location = (float(center[0]), float(center[1]), float(z) + 0.012)
+    obj.rotation_euler = (0.0, 0.0, math.radians(float(rot_z or 0.0)))
+    _metric_uv_from_faces(mesh, tile=2.2)
+    mat_kind = SURFACE_MATERIAL.get(str(kind), "stone")
+    obj.data.materials.append(make_material(mat_kind, texture_dir, role="trim"))
+    obj["sf_role"] = "surface"
+    obj["sf_kind"] = str(kind or "paving")
+    return obj
+
+
+def make_ground(cfg, texture_dir=None, material_override=None):
+    cfg = cfg or {}
+    width = max(4.0, float(cfg.get("width") or 40.0))
+    depth = max(4.0, float(cfg.get("depth") or 40.0))
+    kind = str(material_override or cfg.get("material") or "snow")
+    mesh = bpy.data.meshes.new("SF_Ground")
+    verts = [(-width / 2, -depth / 2, 0), (width / 2, -depth / 2, 0),
+             (width / 2, depth / 2, 0), (-width / 2, depth / 2, 0)]
+    mesh.from_pydata(verts, [], [(0, 1, 2, 3)])
+    mesh.update()
+    obj = bpy.data.objects.new("SF_Ground_" + kind, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location = (0.0, 0.0, -0.02)
+    _metric_uv_from_faces(mesh, tile=4.0 if kind == "snow" else 2.5)
+    obj.data.materials.append(make_material(kind, texture_dir, role="shell"))
+    obj["sf_role"] = "ground"
+    obj["sf_kind"] = kind
+    obj["sf_manifest"] = False
+    return obj
+
+
+# --------------------------------------------------------------- render
+def _world_hdri():
+    image_path = os.environ.get("SF_HDRI") or ""
+    if not image_path or not os.path.isfile(image_path):
+        return None
+    try:
+        image = bpy.data.images.load(image_path, check_existing=True)
+        world = bpy.context.scene.world or bpy.data.worlds.new("World")
+        bpy.context.scene.world = world
+        world.use_nodes = True
+        tree = world.node_tree
+        tree.nodes.clear()
+        out = tree.nodes.new("ShaderNodeOutputWorld")
+        bg = tree.nodes.new("ShaderNodeBackground")
+        env = tree.nodes.new("ShaderNodeTexEnvironment")
+        mapping = tree.nodes.new("ShaderNodeMapping")
+        coord = tree.nodes.new("ShaderNodeTexCoord")
+        env.image = image
+        strength = float(os.environ.get("SF_HDRI_STRENGTH") or 1.0)
+        rot = math.radians(float(os.environ.get("SF_HDRI_ROT") or 0.0))
+        mapping.inputs["Rotation"].default_value[2] = rot
+        bg.inputs["Strength"].default_value = strength
+        tree.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
+        tree.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
+        tree.links.new(env.outputs["Color"], bg.inputs["Color"])
+        tree.links.new(bg.outputs["Background"], out.inputs["Surface"])
+        return image_path
+    except Exception as exc:  # noqa: BLE001
+        print("hdri failed:", exc)
+        return None
+
+
+def add_fog(center, diag, camera_pos, density=0.0025):
+    """A large volume cube: cheap aerial perspective for EEVEE."""
+    try:
+        bpy.ops.mesh.primitive_cube_add(size=max(20.0, float(diag) * 3.2),
+                                        location=(center.x, center.y, center.z))
+        obj = bpy.context.active_object
+        obj.name = "SF_Fog"
+        mat = bpy.data.materials.new("SF_Fog_volume")
+        mat.use_nodes = True
+        tree = mat.node_tree
+        tree.nodes.clear()
+        out = tree.nodes.new("ShaderNodeOutputMaterial")
+        vol = tree.nodes.new("ShaderNodeVolumeScatter")
+        vol.inputs["Color"].default_value = (0.72, 0.80, 0.92, 1.0)
+        vol.inputs["Density"].default_value = max(0.0002, float(density))
+        vol.inputs["Anisotropy"].default_value = 0.35
+        tree.links.new(vol.outputs[0], out.inputs["Volume"])
+        obj.data.materials.append(mat)
+        obj["sf_manifest"] = False
+        return obj
+    except Exception as exc:  # noqa: BLE001
+        print("fog failed:", exc)
+        return None
+
+
+def setup_render(path, width=1920, height=1080, mode="integrate", engine="EEVEE"):
+    scene = bpy.context.scene
+    scene.render.resolution_x = int(width)
+    scene.render.resolution_y = int(height)
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = False
+    scene.render.image_settings.file_format = "JPEG"
+    try:
+        scene.render.image_settings.quality = 92
+    except Exception:
+        pass
+    scene.render.filepath = path
+    if str(engine).upper().startswith("WORK") or mode == "blockout":
+        scene.render.engine = "BLENDER_WORKBENCH"
+        shading = scene.display.shading
+        shading.light = "STUDIO"
+        shading.color_type = "MATERIAL"
+        shading.show_shadows = True
+        shading.show_cavity = True
+        scene.display.render_aa = "8"
+    else:
+        try:
+            scene.render.engine = "BLENDER_EEVEE_NEXT"
+        except Exception:
+            scene.render.engine = "BLENDER_EEVEE"
+        try:
+            scene.eevee.taa_render_samples = 32
+        except Exception:
+            pass
+        _world_hdri()
+    return path
+
+
+def render_to(path):
+    scene = bpy.context.scene
+    scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    return path
+
+
+def save_blend(path):
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    return path
+
+
+def export_glb(path, selection=None):
+    bpy.ops.object.select_all(action="DESELECT")
+    if selection is None:
+        selection = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    selection = [o for o in selection if not o.name.startswith("SF_Fog")]
+    for obj in selection:
+        obj.select_set(True)
+    if selection:
+        bpy.context.view_layer.objects.active = selection[0]
+    bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True,
+                              export_apply=True)
+    return path
+
+
+def export_fbx(path, selection=None):
+    bpy.ops.object.select_all(action="DESELECT")
+    if selection is None:
+        selection = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    selection = [o for o in selection if not o.name.startswith("SF_Fog")]
+    for obj in selection:
+        obj.select_set(True)
+    if selection:
+        bpy.context.view_layer.objects.active = selection[0]
+    bpy.ops.export_scene.fbx(
+        filepath=path, use_selection=True, object_types={"MESH"},
+        apply_scale_options="FBX_SCALE_ALL", path_mode="COPY", embed_textures=True,
+        mesh_smooth_type="FACE", add_leaf_bones=False,
+    )
+    return path
+
+
+# ------------------------------------------------------------ single mesh
+def build_single_mesh(spec, texture_dir=None, raw_path=None, use_texture=True):
+    """Produce one object for a spec, from an imported mesh or procedurally."""
+    spec = spec or {}
+    oid = str(spec.get("id") or "obj")
+    size = spec.get("size") or [1, 1, 1]
+    if raw_path and os.path.isfile(str(raw_path)):
+        obj = import_mesh_any(raw_path, "SF_" + oid)
+        if not _is_closed(obj):
+            solidify_voxel(obj, max(4000, int(spec.get("faces") or 12000)))
+        keep_largest_component(obj)
+        normalise_to_size(obj, size)
+        ref = str(spec.get("ref_image") or "")
+        if use_texture and ref and os.path.isfile(ref):
+            project_front_uv(obj, ref, oid)
+        elif not obj.data.materials:
+            obj.data.materials.append(make_material(str(spec.get("material") or "stone"), texture_dir))
+        return obj, "imported"
+    obj = primitive(oid, str(spec.get("prim") or "box"), size,
+                    png_seed(oid + str(spec.get("name") or "")) % 997)
+    if obj is None:
+        raise RuntimeError("procedural build failed: " + oid)
+    obj.name = "SF_" + oid
+    if not obj.data.materials:
+        obj.data.materials.append(make_material(str(spec.get("material") or "stone"), texture_dir))
+    if not obj.data.uv_layers:
+        _metric_uv_from_faces(obj.data)
+    return obj, "procedural"
+
+
+def mode_single(args):
+    started = time.time()
+    spec = read_json(args["spec"])
+    texture_dir = args.get("textures")
+    reset_scene()
+    obj, source = build_single_mesh(spec, texture_dir, args.get("raw"),
+                                    use_texture=not bool(args.get("no_texture")))
+    apply_aging(obj, 0.85)
+    oid = str(spec.get("id") or "obj")
+    obj["sf_id"] = oid
+    obj["sf_label"] = spec.get("name") or spec.get("label") or oid
+    preview = None
+    if args.get("preview"):
+        lo, hi = scene_bounds([obj])
+        make_camera_and_lights((lo, hi),
+                               {"position": [1.6, -1.9, 1.2],
+                                "look_at": [0.0, 0.0, max(0.3, (hi.z - lo.z) * 0.45)]},
+                               fov=42, mode="model")
+        setup_render(args["preview"], 720, 540, "model", "EEVEE")
+        render_to(args["preview"])
+        preview = args["preview"]
+    # centre at the origin, feet on Z=0, so every consumer gets the same frame
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    try:
+        obj.location = (0.0, 0.0, 0.0)
+        bpy.ops.object.transform_apply(location=True, rotation=False, scale=True)
+    except Exception as exc:  # noqa: BLE001
+        print("apply transform failed:", exc)
+    out_dir = args.get("out-dir") or "."
+    os.makedirs(out_dir, exist_ok=True)
+    glb = os.path.join(out_dir, oid + ".glb")
+    export_glb(glb, [obj])
+    fbx = ""
+    if args.get("fbx"):
+        fbx = os.path.join(out_dir, oid + ".fbx")
+        export_fbx(fbx, [obj])
+    dims = [round(float(v), 3) for v in obj.dimensions]
+    return {
+        "mode": args.get("mode") or "model",
+        "id": oid,
+        "source": source,
+        "glb": glb,
+        "fbx": fbx,
+        "preview": preview,
+        "faces": len(obj.data.polygons),
+        "verts": len(obj.data.vertices),
+        "dims": dims,
+        "seconds": round(time.time() - started, 2),
+    }
+
+
+# -------------------------------------------------------------- blockout
+def _blockout_object(spec, material, rng):
+    prim = str(spec.get("prim") or "box")
+    size = spec.get("size") or [2, 2, 2]
+    name = "BLK_" + safe_name(str(spec.get("id") or spec.get("label") or "o"))
+    obj = primitive(name, prim if prim not in ("terrain",) else "box", size, rng.randint(1, 999))
+    if obj is None:
+        return None
+    obj.name = name
+    if not obj.data.materials:
+        obj.data.materials.append(material)
+    obj["sf_id"] = spec.get("id")
+    obj["sf_label"] = spec.get("label")
+    obj["sf_kind"] = "block"
+    place(obj, spec.get("pos") or [0, 0, 0], spec.get("rot") or [0, 0, 0])
+    return obj
+
+
+def mode_blockout(args):
+    started = time.time()
+    plan = read_json(args["plan"])
+    texture_dir = args.get("textures")
+    reset_scene()
+    rng = random.Random(11)
+    block_mat = make_block_material(0.0)
+    objects = []
+    for spec in plan.get("objects") or []:
+        kind = terrain_kind(spec.get("label"), spec.get("prim"))
+        if kind:
+            try:
+                pos = spec.get("pos") or [0, 0, 0]
+                size = spec.get("size") or [10, 10, 4]
+                obj = make_terrain("TER_" + safe_name(str(spec.get("id") or "t")),
+                                   size[0], size[1], size[2], kind,
+                                   rng.randint(1, 999), pos[2], 40)
+                obj.location = (pos[0], pos[1], pos[2])
+                obj["sf_id"] = spec.get("id")
+                obj["sf_label"] = spec.get("label")
+                obj["sf_kind"] = "terrain"
+                objects.append(obj)
+            except Exception as exc:  # noqa: BLE001
+                print("blockout terrain failed:", exc)
+            continue
+        obj = _blockout_object(spec, block_mat, rng)
+        if obj:
+            objects.append(obj)
+    # site plane so the massing is not floating in the void
+    ground = _cube_object("BLK_site", (80.0, 80.0, 0.2), (0.0, 0.0, -0.2),
+                          make_block_material(-0.10), "block", "block")
+    objects.append(ground)
+    lo, hi = scene_bounds(objects[:-1] or objects)
+    make_camera_and_lights((lo, hi), plan.get("camera") or {}, fov=52, mode="blockout")
+    if args.get("render"):
+        setup_render(args["render"], 1280, 720, "blockout", "WORKBENCH")
+        render_to(args["render"])
+    if args.get("out"):
+        save_blend(args["out"])
+    if args.get("glb"):
+        export_glb(args["glb"], [o for o in objects if o.type == "MESH"])
+    meshes = objects[:-1]
+    return {
+        "objects": [{"id": o.get("sf_id") or o.name, "name": o.name,
+                     "label": o.get("sf_label") or o.name} for o in meshes],
+        "names": [o.name for o in meshes],
+        "count": len(meshes),
+        "blend": args.get("out") or "",
+        "preview": args.get("render") or "",
+        "seconds": round(time.time() - started, 2),
+    }
+
+
+# ------------------------------------------------------------- integrate
+def _angle_deg(rot):
+    out = []
+    for value in rot or [0, 0, 0]:
+        try:
+            v = float(value)
+        except Exception:
+            v = 0.0
+        # layout rotations are radians (|v| <= 2π), part rotations are degrees
+        out.append(math.degrees(v) if abs(v) <= 6.3 else v)
+    return out
+
+
+def _set_tag(obj, ident=None, label=None, kind=None, manifest=True):
+    if ident is not None:
+        obj["sf_id"] = str(ident)
+    if label is not None:
+        obj["sf_label"] = str(label)
+    if kind is not None:
+        obj["sf_kind"] = str(kind)
+    obj["sf_manifest"] = bool(manifest)
+    return obj
+
+
+def _frame_bounds(shells, solids):
+    if shells:
+        xs, ys = [], []
+        top = 0.0
+        base = 0.0
+        for shell in shells:
+            cx = float(shell.get("cx") or 0.0)
+            cy = float(shell.get("cy") or 0.0)
+            w = float(shell.get("width") or 6.0)
+            d = float(shell.get("depth") or 6.0)
+            xs += [cx - w / 2, cx + w / 2]
+            ys += [cy - d / 2, cy + d / 2]
+            base = min(base, float(shell.get("base_z") or 0.0))
+            top = max(top, float(shell.get("base_z") or 0.0)
+                      + sum(float(v) for v in (shell.get("storeys") or [3.0]))
+                      + float(shell.get("roof_rise") or 1.2))
+        if xs:
+            return Vector((min(xs), min(ys), base)), Vector((max(xs), max(ys), top))
+    if solids:
+        return scene_bounds(solids)
+    return Vector((-8, -8, 0)), Vector((8, 8, 6))
+
+
+def _merge_dressing(objs, texture_dir):
+    objs = [o for o in objs if o is not None and o.name in bpy.data.objects]
+    prefixes = ("sf_treeline", "sf_bush", "sf_rock", "sf_grass")
+    for obj in list(bpy.context.scene.objects):
+        if obj.type == "MESH" and any(obj.name.lower().startswith(p) for p in prefixes) and obj not in objs:
+            objs.append(obj)
+    if not objs:
+        return None
+    foliage = make_material("foliage", texture_dir)
+    stone = make_material("stone", texture_dir)
+    for obj in list(objs):
+        if obj.type == "MESH" and len(obj.data.vertices) == 0:
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+            objs.remove(obj)
+    for obj in objs:
+        if obj.type == "MESH" and not obj.data.materials:
+            obj.data.materials.append(stone if "rock" in obj.name.lower() else foliage)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in objs:
+        if obj.type == "MESH":
+            obj.select_set(True)
+    meshes = [o for o in objs if o.type == "MESH"]
+    if not meshes:
+        return None
+    bpy.context.view_layer.objects.active = meshes[0]
+    if len(meshes) > 1:
+        bpy.ops.object.join()
+    merged = bpy.context.view_layer.objects.active
+    merged.name = "SF_DRESSING_0"
+    _metric_uv_from_faces(merged.data)
+    _set_tag(merged, "SF_DRESSING_0", "环境植被与碎石", "dressing")
+    return merged
+
+
+def _record(obj, fbx_path, kind=None, label=None):
+    world = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    lo = [min(p.x for p in world), min(p.y for p in world), min(p.z for p in world)]
+    hi = [max(p.x for p in world), max(p.y for p in world), max(p.z for p in world)]
+    loc = obj.matrix_world.translation
+    dims = obj.dimensions
+    return {
+        "id": obj.name,
+        "source_id": str(obj.get("sf_id") or obj.name),
+        "name": obj.name,
+        "label": str(label or obj.get("sf_label") or obj.name),
+        "kind": str(kind or obj.get("sf_kind") or "mesh"),
+        "fbx": fbx_path,
+        "location": [round(float(v), 4) for v in loc],
+        "bounds": {"min": [round(v, 4) for v in lo], "max": [round(v, 4) for v in hi]},
+        "rotation": [round(float(v), 4) for v in obj.rotation_euler],
+        "scale": [round(float(v), 4) for v in obj.scale],
+        "dimensions": [round(float(v), 4) for v in dims],
+        "materials": [s.material.name for s in obj.material_slots if s.material],
+        "faces": len(obj.data.polygons),
+        "verts": len(obj.data.vertices),
+    }
+
+
+def _shell_box(name, size, loc, material_kind="stone", texture_dir=None, role="shell",
+               bevel=0.0, metric_uv=True):
+    """Single box object with an optional bevel (older shell paths call this)."""
+    obj = _cube_object(name, size, loc, make_material(material_kind, texture_dir, role=role),
+                       role, material_kind)
+    if bevel:
+        try:
+            mod = obj.modifiers.new(name="SF_bevel", type="BEVEL")
+            mod.width = float(bevel)
+            mod.segments = 2
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+        except Exception:
+            pass
+    if not metric_uv and obj.data.uv_layers:
+        obj.data.uv_layers.remove(obj.data.uv_layers[0])
+    return obj
+
+
+def alive_objects(objects):
+    out = []
+    dropped = 0
+    for obj in objects or []:
+        try:
+            obj.name
+            out.append(obj)
+        except Exception:
+            dropped += 1
+    if dropped:
+        print("dropped dead references:", dropped)
+    return out
+
+
+def _terrain_height_at(specs, x, y):
+    """Approximate terrain height for surface snapping (max of fbm patches)."""
+    best = 0.0
+    for index, spec in enumerate(specs or []):
+        try:
+            pos = spec.get("pos") or [0, 0, 0]
+            size = spec.get("size") or [20, 20, 6]
+            seed = png_seed(str(spec.get("id") or index)) % 97
+            u = (float(x) - float(pos[0])) / max(1.0, float(size[0]))
+            v = (float(y) - float(pos[1])) / max(1.0, float(size[1]))
+            if abs(u) > 0.5 or abs(v) > 0.5:
+                continue
+            best = max(best, float(pos[2]) + _fbm(u, v, seed) * float(size[2]) * 0.5)
+        except Exception:
+            continue
+    return best
+
+
+def make_pole(name, x, y, z, seed=0):
+    try:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.07, depth=3.4,
+                                            location=(float(x), float(y), float(z) + 1.7))
+        obj = bpy.context.active_object
+        obj.name = name
+        obj.data.materials.append(make_material("metal", None))
+        return obj
+    except Exception as exc:  # noqa: BLE001
+        print("pole failed:", exc)
+        return None
+
+
+def make_stairs(name, x, y, z, steps=6):
+    boxes = []
+    for i in range(max(1, int(steps))):
+        boxes.append(((1.4, 0.32, 0.16 * (i + 1)),
+                      (float(x), float(y) + 0.32 * i, float(z) + 0.08 * (i + 1)), (0, 0, 0)))
+    return build_boxes_mesh(name, boxes, "stone", None, "trim")
+
+
+def make_rail(name, x, y, z, seed=0):
+    boxes = []
+    for i in range(5):
+        boxes.append(((0.08, 0.08, 1.0),
+                      (float(x) + 1.2 * i, float(y), float(z) + 0.5), (0, 0, 0)))
+    for h in (0.45, 0.95):
+        boxes.append(((4.9, 0.06, 0.06), (float(x) + 2.4, float(y), float(z) + h), (0, 0, 0)))
+    return build_boxes_mesh(name, boxes, "wood", None, "trim")
+
+
+def _is_interior(spec):
+    """Interior furniture is not placed in an exterior scene."""
+    spec = spec or {}
+    cat = str(spec.get("category") or "").lower()
+    if cat in ("interior", "furniture", "indoor"):
+        return True
+    text = str(spec.get("label") or "") + " " + str(spec.get("prim") or "")
+    return any(k in text for k in ("室内", "桌", "椅", "床", "柜", "沙发", "地毯"))
+
+
+def _shape_for_label(label, prim):
+    text = str(label or "")
+    if any(k in text for k in ("拱", "桥洞", "门洞")):
+        return "arch"
+    if any(k in text for k in ("岩", "石", "山")):
+        return "rock"
+    if any(k in text for k in ("树", "林", "灌", "草")):
+        return "blob"
+    return str(prim or "box")
+
+
+def mode_integrate(args):
+    started = time.time()
+    data = read_json(args["manifest"])
+    texture_dir = args.get("textures")
+    out_dir = args.get("out-dir") or "."
+    os.makedirs(out_dir, exist_ok=True)
+    reset_scene()
+    objects = data.get("objects") or []
+    models = data.get("models") or []
+    parts = data.get("parts") or []
+    shells = data.get("shells") or ([data["shell"]] if data.get("shell") else [])
+    model_ids = {str(m.get("id")) for m in models}
+    part_ids = {str(p.get("id")) for p in parts}
+    shell_ids = {str(s.get("source_id")) for s in shells if s.get("source_id")}
+    missing = []
+    placed = []
+    frame_solids = []
+    terrain = []
+
+    # ---- terrain first: buildings are lifted/grounded against it -----------
+    for seed_index, spec in enumerate(objects):
+        kind = terrain_kind(spec.get("label"), spec.get("prim"))
+        if not kind:
+            continue
+        pos = spec.get("pos") or [0, 0, 0]
+        size = spec.get("size") or [20, 20, 6]
+        try:
+            obj = make_terrain("TER_" + safe_name(str(spec.get("id") or "t")),
+                               size[0], size[1], size[2], kind,
+                               png_seed(str(spec.get("id"))) % 999, pos[2], 40)
+            obj.location = (pos[0], pos[1], pos[2])
+            obj.rotation_euler = (0.0, 0.0, math.radians(_angle_deg(spec.get("rot"))[2]))
+            _set_tag(obj, spec.get("id"), spec.get("label"), "terrain")
+            placed.append(obj)
+            terrain.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": spec.get("id"), "label": spec.get("label"), "why": str(exc)[:120]})
+
+    # ---- parametric shells -------------------------------------------------
+    for index, shell in enumerate(shells):
+        try:
+            made = build_shell(shell, texture_dir, index)
+            for obj in made:
+                if obj.get("sf_role") == "shell":
+                    _set_tag(obj, None, "墙体与楼板", "shell")
+                elif obj.get("sf_role") == "roof":
+                    _set_tag(obj, None, "坡屋顶", "roof")
+                elif obj.get("sf_role") == "glazing":
+                    _set_tag(obj, None, "窗玻璃", "glazing")
+                else:
+                    _set_tag(obj, None, "建筑线脚", "trim")
+            placed += made
+            frame_solids += made
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": "shell%d" % index, "label": "外壳", "why": str(exc)[:200]})
+
+    # ---- real models -------------------------------------------------------
+    for item in models:
+        try:
+            path = str(item.get("file") or "")
+            if not os.path.isfile(path):
+                raise RuntimeError("file missing")
+            obj = import_mesh_any(path, "SF_" + str(item.get("id")))
+            normalise_to_size(obj, item.get("size") or [1, 1, 1])
+            if not obj.data.materials:
+                obj.data.materials.append(make_material(str(item.get("material") or "stone"), texture_dir))
+            place(obj, item.get("pos") or [0, 0, 0], _angle_deg(item.get("rot")))
+            obj.name = safe_name("SF_" + str(item.get("id")))
+            _set_tag(obj, item.get("id"), item.get("label"), "model")
+            placed.append(obj)
+            frame_solids.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": item.get("id"), "label": item.get("label"), "why": str(exc)[:160]})
+
+    # ---- parts -------------------------------------------------------------
+    for item in parts:
+        try:
+            path = str(item.get("file") or "")
+            if not os.path.isfile(path):
+                raise RuntimeError("file missing")
+            obj = import_mesh_any(path, "PRT_" + safe_name(str(item.get("id"))))
+            normalise_to_size(obj, item.get("size") or [0.6, 0.6, 0.6])
+            extra = float(item.get("scale") or 1.0)
+            if abs(extra - 1.0) > 1e-3:
+                obj.scale = (extra, extra, extra)
+                bpy.ops.object.select_all(action="DESELECT")
+                obj.select_set(True)
+                bpy.context.view_layer.objects.active = obj
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            if not obj.data.materials:
+                obj.data.materials.append(make_material(str(item.get("material") or "stone"), texture_dir))
+            place(obj, item.get("pos") or [0, 0, 0], _angle_deg(item.get("rot")))
+            obj.name = safe_name("PRT_%s_%s" % (item.get("id"), item.get("name") or "part"))
+            _set_tag(obj, item.get("id"), item.get("name"), "part")
+            placed.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": item.get("id"), "label": item.get("name"), "why": str(exc)[:160]})
+
+    # ---- procedural objects the shell/models do not cover ------------------
+    for spec in objects:
+        ident = str(spec.get("id") or "")
+        label = str(spec.get("label") or "")
+        if terrain_kind(label, spec.get("prim")):
+            continue
+        if surface_kind(label) or str(spec.get("prim")) == "plane":
+            continue
+        if ident in model_ids or ident in part_ids or ident in shell_ids:
+            continue
+        pos = spec.get("pos") or [0, 0, 0]
+        if _shell_provides(label, float(pos[0]), float(pos[1]), shells, 0.6, ident):
+            continue
+        try:
+            name = "PRP_%s_%s" % (ident, safe_name(label or "obj", maxlen=20))
+            if scatter is not None and scatter.is_aggregate(spec):
+                obj = build_scatter_object(name, spec, shells)
+            else:
+                obj = primitive(name, str(spec.get("prim") or "box"),
+                                spec.get("size") or [1, 1, 1],
+                                png_seed(ident + label) % 997)
+            if obj is None or len(obj.data.vertices) == 0:
+                if obj is not None:
+                    try:
+                        bpy.data.objects.remove(obj, do_unlink=True)
+                    except Exception:
+                        pass
+                continue
+            obj.name = name
+            obj.data.materials.clear()
+            obj.data.materials.append(make_material(str(spec.get("material") or "stone"), texture_dir))
+            # procedural primitives build upward from z=0 (trees, rocks), while
+            # the plan's pos is the object's centre: setting location=pos lifted
+            # every grove half its height into the air. Centre the bounds instead.
+            bpy.context.view_layer.update()
+            zs = [(obj.matrix_world @ Vector(c)).z for c in obj.bound_box]
+            obj.location = (float(pos[0]), float(pos[1]),
+                            float(pos[2]) - (min(zs) + max(zs)) / 2.0)
+            obj.rotation_euler = (0.0, 0.0, math.radians(_angle_deg(spec.get("rot"))[2]))
+            _set_tag(obj, ident, label, "prop")
+            placed.append(obj)
+            if not _is_interior(spec):
+                frame_solids.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": ident, "label": label, "why": str(exc)[:120]})
+
+    # ---- surfaces ----------------------------------------------------------
+    for spec in objects:
+        label = str(spec.get("label") or "")
+        kind = surface_kind(label)
+        if not kind and str(spec.get("prim")) != "plane":
+            continue
+        if str(spec.get("id")) in shell_ids:
+            continue
+        pos = spec.get("pos") or [0, 0, 0]
+        if _inside_shell(float(pos[0]), float(pos[1]), shells, -0.5) and kind != "water":
+            continue
+        try:
+            size = spec.get("size") or [10, 10, 0.1]
+            name = "SUR_%s_%s" % (spec.get("id"), safe_name(kind or "paving", maxlen=12))
+            obj = make_surface(name, size[0], size[1], kind or "paving", texture_dir,
+                               float(pos[2] or 0.0), _angle_deg(spec.get("rot"))[2],
+                               (float(pos[0]), float(pos[1])), terrain, 8)
+            _set_tag(obj, spec.get("id"), label, "surface")
+            placed.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            missing.append({"id": spec.get("id"), "label": label, "why": str(exc)[:120]})
+
+    # ---- ground and dressing ----------------------------------------------
+    ground_cfg = data.get("ground") or {}
+    # the scatter extends well past a 50 m plot; a small ground leaves the far
+    # treeline floating against the sky. The delivery footprint is unchanged.
+    visual_ground = dict(ground_cfg)
+    visual_ground["width"] = max(150.0, float(ground_cfg.get("width") or 0.0))
+    visual_ground["depth"] = max(150.0, float(ground_cfg.get("depth") or 0.0))
+    make_ground(visual_ground, texture_dir, ground_cfg.get("material"))
+    try:
+        dress = scatter_dressing(shells, texture_dir, 11)
+        merged_dress = _merge_dressing(dress, texture_dir)
+        if merged_dress is not None:
+            placed.append(merged_dress)
+    except Exception as exc:  # noqa: BLE001
+        print("dressing failed:", exc)
+
+    placed = merge_shell_groups(placed, texture_dir)
+    prepare_meshes(1.0, print)
+
+    # ---- camera, lights, renders ------------------------------------------
+    lo, hi = _frame_bounds(shells, frame_solids)
+    make_camera_and_lights((lo, hi), data.get("camera") or {}, fov=52, mode="integrate")
+    render_path = args.get("render") or os.path.join(out_dir, "integrate.jpg")
+    setup_render(render_path, 1920, 1080, "integrate", "EEVEE")
+    render_to(render_path)
+    views = [render_path]
+
+    cam = bpy.context.scene.camera
+    if cam is not None and shells:
+        main = max(shells, key=lambda s: float(s.get("width") or 0) * float(s.get("depth") or 0))
+        cx = float(main.get("cx") or 0.0)
+        cy = float(main.get("cy") or 0.0)
+        w = float(main.get("width") or 6.0)
+        d = float(main.get("depth") or 6.0)
+        height = sum(float(v) for v in (main.get("storeys") or [3.0]))
+        street = os.path.join(out_dir, "integrate_street.jpg")
+        cam.location = (cx + w * 0.35, cy + d / 2 + 18.0, 1.65)
+        cam.data.angle = math.radians(68.0)
+        target = Vector((cx, cy - d * 0.15, max(1.6, height * 0.40)))
+        cam.rotation_euler = (target - Vector(cam.location)).to_track_quat("-Z", "Y").to_euler()
+        setup_render(street, 1920, 1080, "integrate", "EEVEE")
+        render_to(street)
+        views.append(street)
+
+        view1 = os.path.join(out_dir, "integrate_view1.jpg")
+        span = max(w, d)
+        cam.location = (cx - span * 2.4, cy - span * 1.9, max(3.2, height * 1.35))
+        cam.data.angle = math.radians(58.0)
+        target = Vector((cx, cy, max(1.8, height * 0.42)))
+        cam.rotation_euler = (target - Vector(cam.location)).to_track_quat("-Z", "Y").to_euler()
+        setup_render(view1, 1920, 1080, "integrate", "EEVEE")
+        render_to(view1)
+        views.append(view1)
+
+    # ---- export -----------------------------------------------------------
+    blend_path = args.get("blend") or os.path.join(out_dir, "scene.blend")
+    save_blend(blend_path)
+    glb_path = args.get("glb") or os.path.join(out_dir, "scene.glb")
+    fbx_path = args.get("fbx") or os.path.join(out_dir, "scene.fbx")
+    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    export_glb(glb_path, meshes)
+    export_fbx(fbx_path, meshes)
+
+    mesh_dir = os.path.join(out_dir, "meshes")
+    os.makedirs(mesh_dir, exist_ok=True)
+    records = []
+    terrain_paths = []
+    for obj in meshes:
+        if obj.get("sf_manifest") is False or len(obj.data.vertices) == 0:
+            continue
+        record = _record(obj, "")
+        fname = safe_name(obj.name) + ".fbx"
+        target = os.path.join(mesh_dir, fname)
+        try:
+            export_fbx(target, [obj])
+            record["fbx"] = os.path.abspath(target)
+        except Exception as exc:  # noqa: BLE001
+            record["fbx"] = ""
+            print("per-object fbx failed:", obj.name, exc)
+        if record["kind"] == "terrain":
+            terrain_paths.append(record["fbx"])
+        records.append(record)
+
+    manifest_out = args.get("manifest-out") or os.path.join(out_dir, "integrated_manifest.json")
+    write_json(manifest_out, {
+        "blend": os.path.abspath(blend_path),
+        "glb": os.path.abspath(glb_path),
+        "fbx": os.path.abspath(fbx_path),
+        "views": views,
+        "objects": records,
+        "missing": missing,
+        "camera": data.get("camera") or {},
+        "ground": ground_cfg,
+    })
+    return {
+        "object_count": len(records),
+        "views": views,
+        "terrain": terrain_paths,
+        "missing": missing,
+        "seconds": round(time.time() - started, 1),
+        "mesh_dir": mesh_dir,
+    }
+
+
+def main():
+    args = parse_args()
+    mode = str(args.get("mode") or "blockout")
+    modes = {"blockout": mode_blockout, "model": mode_single,
+             "part": mode_single, "integrate": mode_integrate}
+    fn = modes.get(mode)
+    if fn is None:
+        report({"ok": False, "mode": mode, "error": "unknown mode: " + mode})
+        return
+    try:
+        result = fn(args) or {}
+    except Exception:
+        report({"ok": False, "mode": mode, "error": str(sys.exc_info()[1]),
+                "trace": traceback.format_exc()[-4000:]})
+        return
+    payload = {"ok": True, "mode": mode}
+    payload.update(result or {})
+    report(payload)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+

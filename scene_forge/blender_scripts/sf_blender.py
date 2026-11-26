@@ -1,15 +1,9 @@
-"""SceneForge Blender worker.
+"""SceneForge Blender worker (source entry point).
 
-Rebuild in progress
--------------------
-The original source of this worker was destroyed by a bad edit
-(docs/事故记录-sf_blender源码丢失.md). The compiled code survived and is loaded
-through sf_legacy; this file adopts that namespace and replaces functions with
-readable source one at a time — right now the vegetation/scatter path and the
-model import path.
-
-Everything not redefined here still resolves to the recovered bytecode, so the
-pipeline keeps producing identical geometry while the migration continues.
+The 2024 source-loss incident left this worker running from recovered bytecode.
+Round 16 rebuilt the missing functions as `sf_core.py`; this file imports that
+source namespace and layers the later improvements on top (species scatter,
+street furniture, material grading, cinematic finish). No .pyc is loaded.
 """
 import math
 import os
@@ -24,11 +18,11 @@ for _path in (_ROOT, _HERE):
 
 from scene_forge import scatter  # noqa: E402
 
-import sf_legacy  # noqa: E402
+import sf_core  # noqa: E402
 
 # ---- adopt the recovered implementation -----------------------------------
-_NAMESPACE = sf_legacy.load_namespace()
-globals().update({k: v for k, v in _NAMESPACE.items() if not k.startswith("__")})
+_NAMESPACE = {k: v for k, v in vars(sf_core).items() if not k.startswith("__")}
+globals().update(_NAMESPACE)
 
 # a true black material for shadow gaps and window cavities: the existing
 # "metal" is a light grey and disappears against a roof at noon
@@ -658,7 +652,7 @@ def scatter_dressing(shell_specs, texture_dir, seed=0):
 
 
 _NAMESPACE["scatter_dressing"] = scatter_dressing
-sf_legacy.scatter_dressing = scatter_dressing
+sf_core.scatter_dressing = scatter_dressing
 
 _ORIG_INTEGRATE = globals()["mode_integrate"]
 
@@ -789,21 +783,25 @@ def _road_curbs():
         if w < 1.2 or d < 1.2:
             continue
         if w >= d:
-            for y in (miny + 0.09, maxy - 0.09):
-                stone.append(((w, 0.18, 0.15), ((minx + maxx) / 2, y, 0.075), (0, 0, 0)))
+            for y in (miny + 0.07, maxy - 0.07):
+                stone.append(((w, 0.14, 0.075), ((minx + maxx) / 2, y, 0.038), (0, 0, 0)))
         else:
-            for x in (minx + 0.09, maxx - 0.09):
-                stone.append(((0.18, d, 0.15), (x, (miny + maxy) / 2, 0.075), (0, 0, 0)))
+            for x in (minx + 0.07, maxx - 0.07):
+                stone.append(((0.14, d, 0.075), (x, (miny + maxy) / 2, 0.038), (0, 0, 0)))
         # a drain cover: one small dark square makes the surface read as a street
         metal.append(((0.72, 0.5, 0.025),
                       ((minx + maxx) / 2 + 0.9, (miny + maxy) / 2, 0.016), (0, 0, 0)))
     try:
         if stone:
-            curb = build_boxes_mesh("SF_road_curb", stone, "stone", None, "trim")
+            curb = build_boxes_mesh("SF_road_curb", stone, "concrete", None, "trim")
             _white_vertex_color(curb)
+            curb["sf_kind"] = "curb"
+            curb["sf_label"] = "路缘石"
         if metal:
             detail = build_boxes_mesh("SF_road_detail", metal, "metal", None, "trim")
             _white_vertex_color(detail)
+            detail["sf_kind"] = "curb"
+            detail["sf_label"] = "排水盖"
     except Exception as exc:  # noqa: BLE001
         print("road curbs failed:", exc)
 
@@ -892,13 +890,17 @@ def cinematic_finish():
     scene = bpy.context.scene
     _swap_shell_walls()
     _clean_foliage()
-    _road_curbs()
+    # Road curbs are modelled but left off by default: on an L-shaped plot the
+    # two road slabs meet at odd angles and a raised curb reads as a loose beam
+    # lying on the snow. Set SF_ROAD_CURBS=1 to bring them back.
+    if os.environ.get("SF_ROAD_CURBS") == "1":
+        _road_curbs()
     changed = tune_texture_scale()
     _tune_materials()
     try:
         scene.view_settings.view_transform = "AgX"
         scene.view_settings.look = "AgX - Medium High Contrast"
-        scene.view_settings.exposure = 0.55
+        scene.view_settings.exposure = 0.85
     except Exception as exc:  # noqa: BLE001
         print("colour management failed:", exc)
     try:
@@ -944,7 +946,7 @@ def render_to(path):
 
 
 _NAMESPACE["render_to"] = render_to
-sf_legacy.render_to = render_to
+sf_core.render_to = render_to
 
 def mode_integrate(args):
     """Read the layout before the recovered integration runs.
@@ -1072,10 +1074,10 @@ _NAMESPACE["primitive"] = primitive
 _NAMESPACE["build_single_mesh"] = build_single_mesh
 _NAMESPACE["make_terrain"] = make_terrain
 _NAMESPACE["mode_integrate"] = mode_integrate
-sf_legacy.primitive = primitive
-sf_legacy.build_single_mesh = build_single_mesh
-sf_legacy.make_terrain = make_terrain
-sf_legacy.mode_integrate = mode_integrate
+sf_core.primitive = primitive
+sf_core.build_single_mesh = build_single_mesh
+sf_core.make_terrain = make_terrain
+sf_core.mode_integrate = mode_integrate
 bmesh = globals().get("bmesh")
 bpy = globals().get("bpy")
 

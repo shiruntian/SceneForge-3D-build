@@ -1,4 +1,9 @@
-"""The original SceneForge Blender worker, kept as executable bytecode.
+"""ARCHIVED bytecode loader — not imported by the live pipeline.
+
+The source reconstruction lives in `sf_core.py`; this file is kept only as
+provenance for the 2024 source-loss incident. Do not add new callers.
+
+Original SceneForge Blender worker, kept as executable bytecode.
 
 Why this file exists: the readable source of the worker was destroyed by a bad
 edit (docs/事故记录-sf_blender源码丢失.md). The compiled artifacts survived, so the

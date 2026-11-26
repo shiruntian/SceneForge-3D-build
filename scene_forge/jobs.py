@@ -179,9 +179,12 @@ class JobManager:
                 job.ended_at = time.time()
                 job.message = "已完成"
                 job.say("完成，用时 %.1fs" % job.elapsed)
-                project.set_step(step, status="done", progress=100,
-                                  summary=(result or {}).get("summary") or title,
-                                  finished_at=time.time())
+                # the auto director drives all six steps itself; marking step 1
+                # done with the auto summary would overwrite its real result
+                if job.kind != "auto":
+                    project.set_step(step, status="done", progress=100,
+                                     summary=(result or {}).get("summary") or title,
+                                     finished_at=time.time())
             except JobCancelled:
                 job.status = "cancelled"
                 job.ended_at = time.time()

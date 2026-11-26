@@ -235,6 +235,45 @@ def select_image(project, image_id: str) -> dict:
 
 
 # ------------------------------------------------------------------- step 2
+def orient_camera(layout: dict, log=lambda m: None) -> bool:
+    """Put the hero camera on the side the entrance is on.
+
+    The parametric shell builds its doors on the "front" facade (+Y in shell
+    space). The planner's camera convention is the opposite (-Y, looking +Y), so
+    every render showed the *back* of the building: no doors, no shopfronts, no
+    awnings — the exact details that make a street read. Mirroring the camera
+    across the shell is a two-line fix that affects Blender, the reference crops
+    and Unreal alike.
+    """
+    cam = (layout or {}).get("camera") or {}
+    shells = (layout or {}).get("shells") or ([layout["shell"]] if (layout or {}).get("shell") else [])
+    if not cam.get("position") or not shells:
+        return False
+    main = max(shells, key=lambda s: float(s.get("width") or 0) * float(s.get("depth") or 0))
+    counts = {}
+    for op in main.get("openings") or []:
+        if float(op.get("sill") or 0.0) <= 0.05:
+            side = str(op.get("side") or "")
+            counts[side] = counts.get(side, 0) + 1
+    if not counts:
+        return False
+    side = max(counts, key=counts.get)
+    axis = 1 if side in ("front", "back") else 0
+    want = 1.0 if side in ("front", "right") else -1.0
+    center = float(main.get("cy" if axis == 1 else "cx") or 0.0)
+    pos = list(cam.get("position") or [0, 0, 0])
+    look = list(cam.get("look_at") or [0, 0, 0])
+    if (float(pos[axis]) - center) * want >= 0:
+        return False
+    pos[axis] = 2 * center - float(pos[axis])
+    look[axis] = 2 * center - float(look[axis])
+    cam["position"] = [round(v, 3) for v in pos]
+    cam["look_at"] = [round(v, 3) for v in look]
+    layout["camera"] = cam
+    log(f"相机已转到入口侧（{side}）")
+    return True
+
+
 AUX_VIEWS = [
     ("顶视布局", "top-down orthographic floor plan of the same scene, straight above, no perspective, "
                  "showing the footprint and relative positions of every building and prop"),
@@ -262,6 +301,10 @@ def _aux_views(project, settings, cfg, description: str, job, count: int = 2,
     if not bool(cfg.get("multi_view", True)):
         return out
     img_cfg = settings["steps"].get("1") or {}
+    # SDXL only understands English. The Chinese brief was already rewritten for
+    # step 1 and cached; reusing it here keeps the aux views in the same scene
+    # instead of asking for "a street corner" in a language CLIP cannot read.
+    prompt_base = str((project.data.get("image_prompt") or {}).get("prompt") or description)
     view_dir = project.dir("images/views")
     view_dir.mkdir(parents=True, exist_ok=True)
     for label, hint in AUX_VIEWS[: max(0, count)]:
@@ -276,7 +319,7 @@ def _aux_views(project, settings, cfg, description: str, job, count: int = 2,
             "steps": max(18, int(img_cfg.get("steps") or 24)),
             "cfg": float(img_cfg.get("cfg") or 6.5),
         }
-        prompt = description.strip() + ", " + hint
+        prompt = prompt_base.strip() + ", " + hint
         seed = int(time.time() * 1000) % 100000 + len(out)
         done = False
         # structure-conditioned pass: keeps the main frame's layout
@@ -391,6 +434,12 @@ def run_step2(project, settings, params, job) -> dict:
             job.say("  · " + note)
     except Exception as exc:  # noqa: BLE001
         job.say(f"尺度标定跳过：{str(exc)[:120]}")
+
+    # the hero shot must look at the entrance, not at the back wall
+    try:
+        orient_camera(layout, log_fn(job))
+    except Exception as exc:  # noqa: BLE001
+        job.say(f"相机方位校正跳过：{str(exc)[:100]}")
 
     old_labels = [o.get("label") for o in (project.data.get("layout") or {}).get("objects") or []]
     new_labels = [o.get("label") for o in layout.get("objects") or []]
@@ -599,6 +648,9 @@ def run_step3(project, settings, params, job) -> dict:
     # placed anyway (that is how an AI forest blob ends up in the scene)
     keep_ids = {o["id"] for o in targets}
     models: list[dict] = [m for m in (project.data.get("models") or []) if m.get("id") in keep_ids]
+    if not models:
+        # the old assemble preview belongs to a run whose models no longer exist
+        project.data["models_preview"] = {}
 
     if provider in ("hunyuan", "tripo"):
         refs_dir = project.dir("models/scene/refs")
@@ -988,7 +1040,7 @@ def run_step4(project, settings, params, job) -> dict:
                     "preview": project.rel(preview) if preview.is_file() else "",
                     "provider": result.get("provider"),
                     "faces": result.get("faces"),
-                    "verticies": result.get("verts"),
+                    "verts": result.get("verts"),
                     "notes": result.get("notes") or [],
                     "duration": round(time.time() - started, 1),
                     "attempts": int(part.get("attempts") or 0) + 1,
@@ -1009,7 +1061,9 @@ def run_step4(project, settings, params, job) -> dict:
             failed.append(part["id"])
         project.data["parts"] = parts
         project.save()
-        job.advance(f"{part['name']} {'完成' if part.get('status') == 'done' else '失败'} · {part.get('duration')}s · 平均 {sum(durations) / len(durations):.1f}s" if durations else f"{part['name']} 完成 · {part.get('duration')}s")
+        ok_label = "完成" if part.get("status") == "done" else "失败"
+        avg = f" · 平均 {sum(durations) / len(durations):.1f}s" if durations else ""
+        job.advance(f"{part['name']} {ok_label} · {part.get('duration')}s{avg}")
 
     done = [p for p in parts if p.get("status") == "done"]
     project.clear_problems(4)
@@ -1195,6 +1249,13 @@ def _objects_with_prototypes(project, objects: list[dict]) -> list[dict]:
 def run_step5(project, settings, params, job) -> dict:
     cfg = step_cfg(settings, 5, params)
     layout = project.data.get("layout") or {}
+    # older projects were rendered from the back: fix the camera on re-run too
+    try:
+        if orient_camera(layout, log_fn(job)):
+            project.data["layout"] = layout
+            project.save()
+    except Exception as exc:  # noqa: BLE001
+        job.say(f"相机方位校正跳过：{str(exc)[:100]}")
     models = [m for m in project.data.get("models") or [] if m.get("status") == "done" and m.get("file")]
     parts = [p for p in project.data.get("parts") or [] if p.get("status") == "done" and p.get("file")]
     # a grove/rock field is not placed as one object: step 5 instances it from the
@@ -1474,6 +1535,14 @@ def run_step6(project, settings, params, job) -> dict:
         job.advance("完成")
     project.set_step(6, status="done", progress=100, summary=summary)
     project.invalidate_from(6)
+    # a delivery gate is only useful if it runs without being asked
+    try:
+        from . import audit as audit_mod
+        report = audit_mod.run(project, settings)
+        job.say("交付体检：%.1f 分（%s 级），阻断 %d 项"
+                % (report["score"], report["grade"], len(report["blockers"])))
+    except Exception as exc:  # noqa: BLE001
+        job.say("交付体检跳过：" + str(exc)[:120])
     return {"summary": summary, "engine": project.data["engine"], "launch": project.data["engine"].get("launch")}
 
 
@@ -1523,11 +1592,13 @@ def reset_step(project, n: int) -> dict:
         project.data["layout"] = {"objects": [], "camera": {}, "ground": {}, "palette": []}
         project.data["blockout"] = {}
         project.data["models"] = []
+        project.data["models_preview"] = {}
         project.data["parts"] = []
         project.data["integrated"] = {}
         project.invalidate_from(2)
     elif n == 3:
         project.data["models"] = []
+        project.data["models_preview"] = {}
         project.data["integrated"] = {}
         project.invalidate_from(3)
     elif n == 4:

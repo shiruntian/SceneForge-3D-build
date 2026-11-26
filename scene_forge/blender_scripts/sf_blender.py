@@ -30,6 +30,15 @@ import sf_legacy  # noqa: E402
 _NAMESPACE = sf_legacy.load_namespace()
 globals().update({k: v for k, v in _NAMESPACE.items() if not k.startswith("__")})
 
+# a true black material for shadow gaps and window cavities: the existing
+# "metal" is a light grey and disappears against a roof at noon
+_MAT_RGB = globals().get("MATERIAL_RGB")
+if isinstance(_MAT_RGB, dict):
+    _MAT_RGB.setdefault("shadow", (0.024, 0.016, 0.011))
+_MAT_ROUGH = globals().get("MATERIAL_ROUGH")
+if isinstance(_MAT_ROUGH, dict):
+    _MAT_ROUGH.setdefault("shadow", 0.92)
+
 _FALLBACK_PRIMITIVE = globals()["primitive"]
 _FALLBACK_BUILD_SINGLE = globals()["build_single_mesh"]
 
@@ -456,8 +465,486 @@ def _scatter_from_mesh(spec, texture_dir, raw_path, use_texture):
     return merged, "imported"
 
 
+_ORIG_SCATTER = globals()["scatter_dressing"]
+
+
+def _bx(size, loc, rot=(0.0, 0.0, 0.0)):
+    return (tuple(float(v) for v in size), tuple(float(v) for v in loc), tuple(float(v) for v in rot))
+
+
+def _front_side(spec):
+    """The facade with the most openings is the one the street faces."""
+    counts = {}
+    for opening in spec.get("openings") or []:
+        side = str(opening.get("side") or "front")
+        counts[side] = counts.get(side, 0) + 1
+    if not counts:
+        return "front"
+    return max(counts, key=counts.get)
+
+
+def _street_frame(spec):
+    """Return (origin_x, origin_y, along, outward, span) for the street facade."""
+    cx, cy = float(spec.get("cx") or 0.0), float(spec.get("cy") or 0.0)
+    w = max(3.0, float(spec.get("width") or 6.0))
+    d = max(3.0, float(spec.get("depth") or 6.0))
+    side = _front_side(spec)
+    if side == "back":
+        return (cx, cy - d / 2, (1.0, 0.0), (0.0, -1.0), w)
+    if side == "left":
+        return (cx - w / 2, cy, (0.0, 1.0), (-1.0, 0.0), d)
+    if side == "right":
+        return (cx + w / 2, cy, (0.0, 1.0), (1.0, 0.0), d)
+    return (cx, cy + d / 2, (1.0, 0.0), (0.0, 1.0), w)
+
+
+def _door_along(spec, side):
+    for opening in spec.get("openings") or []:
+        if str(opening.get("side")) == side and float(opening.get("sill") or 0.0) <= 0.05:
+            return float(opening.get("along") or 0.0)
+    return 0.0
+
+
+def _glow_material(name="SF_lamp_glow", color=(1.0, 0.74, 0.40), strength=4.0):
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    emit = tree.nodes.new("ShaderNodeEmission")
+    emit.inputs["Color"].default_value = (color[0], color[1], color[2], 1.0)
+    emit.inputs["Strength"].default_value = strength
+    tree.links.new(emit.outputs[0], out.inputs[0])
+    return mat
+
+
+def _street_furniture(spec, texture_dir, made):
+    """Fence, lamp, crates, planter, stepping stones and a puddle around a shell.
+
+    These are the objects that give a scene its scale: a 2.8 m lamp next to a
+    door tells the viewer how big the door is, and a fence turns a building on a
+    plane into a plot. All of it is batched into four meshes, so the cost is
+    Python time, not GPU time — which is exactly the budget this machine has.
+    """
+    if float(spec.get("width") or 0) < 4.0 and float(spec.get("depth") or 0) < 4.0:
+        return made
+    # only a building with an entrance gets a front garden: fencing every barn
+    # in a row produces overlapping fences between neighbours
+    if not any(float(op.get("sill") or 0.0) <= 0.05 for op in (spec.get("openings") or [])):
+        return made
+    ox, oy, along, outward, span = _street_frame(spec)
+    side = _front_side(spec)
+    door = _door_along(spec, side)
+    wood, metal, stone, glass_boxes = [], [], [], []
+    front = 2.35
+    # ---- fence: posts + two rails, with a gap in front of the door ----------
+    if span >= 5.0:
+        start, end = -span / 2 - 1.1, span / 2 + 1.1
+        gap_lo, gap_hi = door - 1.15, door + 1.15
+        x = start
+        while x <= end:
+            if not (gap_lo - 0.3 <= x <= gap_hi + 0.3):
+                px = ox + along[0] * x + outward[0] * front
+                py = oy + along[1] * x + outward[1] * front
+                wood.append(_bx((0.11, 0.11, 1.15), (px, py, 0.575)))
+                wood.append(_bx((0.17, 0.17, 0.05), (px, py, 1.17)))
+            x += 1.35
+        for z in (0.52, 0.98):
+            for lo, hi in ((start, gap_lo), (gap_hi, end)):
+                length = hi - lo
+                if length <= 0.2:
+                    continue
+                mid = (lo + hi) / 2
+                px = ox + along[0] * mid + outward[0] * front
+                py = oy + along[1] * mid + outward[1] * front
+                if abs(along[0]) > 0.5:
+                    wood.append(_bx((length, 0.06, 0.08), (px, py, z)))
+                else:
+                    wood.append(_bx((0.06, length, 0.08), (px, py, z)))
+    # ---- stepping stones from the door to the gate --------------------------
+    for i in range(4):
+        t = 0.55 + i * 0.55
+        px = ox + along[0] * door + outward[0] * t
+        py = oy + along[1] * door + outward[1] * t
+        stone.append(_bx((0.62 + 0.05 * (i % 2), 0.44, 0.06), (px, py, 0.03),
+                         (0.0, 0.0, 12.0 * (i - 1))))
+    # ---- lamp post: the scale reference the scene was missing ---------------
+    lamp_along = door + 3.6
+    lx = ox + along[0] * lamp_along + outward[0] * (front - 0.5)
+    ly = oy + along[1] * lamp_along + outward[1] * (front - 0.5)
+    metal.append(_bx((0.12, 0.12, 3.05), (lx, ly, 1.52)))
+    metal.append(_bx((0.34, 0.34, 0.08), (lx, ly, 0.04)))
+    arm = 0.42
+    metal.append(_bx((arm, 0.07, 0.07), (lx + outward[0] * arm / 2, ly + outward[1] * arm / 2, 3.02)))
+    hx, hy = lx + outward[0] * arm, ly + outward[1] * arm
+    metal.append(_bx((0.30, 0.30, 0.06), (hx, hy, 2.94)))
+    glass_boxes.append(_bx((0.22, 0.22, 0.30), (hx, hy, 2.78)))
+    metal.append(_bx((0.26, 0.26, 0.05), (hx, hy, 2.60)))
+    try:
+        lamp = bpy.data.lights.new("SF_lamp_light", "POINT")
+        lamp.energy = 42.0
+        lamp.color = (1.0, 0.72, 0.42)
+        lamp.shadow_soft_size = 0.35
+        lamp_obj = bpy.data.objects.new("SF_lamp_light", lamp)
+        lamp_obj.location = (hx, hy, 2.76)
+        bpy.context.scene.collection.objects.link(lamp_obj)
+    except Exception as exc:  # noqa: BLE001
+        print("lamp light failed:", exc)
+    # ---- crates and a planter beside the door -------------------------------
+    crate_along = door - 2.05
+    for i, (dz, size) in enumerate(((0.28, 0.55), (0.80, 0.46))):
+        px = ox + along[0] * (crate_along + (0.12 if i else 0)) + outward[0] * 0.78
+        py = oy + along[1] * (crate_along + (0.12 if i else 0)) + outward[1] * 0.78
+        wood.append(_bx((size, size, size), (px, py, dz)))
+        wood.append(_bx((size * 1.02, 0.045, 0.045), (px, py, dz + size * 0.26)))
+    planter = door + 1.55
+    px = ox + along[0] * planter + outward[0] * 0.62
+    py = oy + along[1] * planter + outward[1] * 0.62
+    stone.append(_bx((0.72, 0.5, 0.42), (px, py, 0.21)))
+    glass_boxes.append(_bx((0.62, 0.4, 0.16), (px, py, 0.48)))
+    # ---- a puddle: EEVEE picks up the sky, which reads as wet ground --------
+    try:
+        bpy.ops.mesh.primitive_cylinder_add(
+            vertices=12, radius=0.85, depth=0.025,
+            location=(ox + along[0] * (door - 3.3) + outward[0] * 1.25,
+                      oy + along[1] * (door - 3.3) + outward[1] * 1.25, 0.012))
+        puddle = bpy.context.active_object
+        puddle.name = "SF_puddle"
+        puddle.data.materials.append(make_material("water", texture_dir))
+        made.append(puddle)
+    except Exception as exc:  # noqa: BLE001
+        print("puddle failed:", exc)
+    for name, boxes, kind, role in (
+        ("SF_street_wood", wood, "wood", "trim"),
+        ("SF_street_metal", metal, "metal", "trim"),
+        ("SF_street_stone", stone, "stone", "trim"),
+    ):
+        if not boxes:
+            continue
+        try:
+            made.append(build_boxes_mesh(name, boxes, kind, texture_dir, role))
+        except Exception as exc:  # noqa: BLE001
+            print("%s failed: %s" % (name, exc))
+    if glass_boxes:
+        try:
+            shade = build_boxes_mesh("SF_lamp_glass", glass_boxes, "glass", texture_dir, "trim")
+            shade.data.materials.clear()
+            shade.data.materials.append(_glow_material())
+            made.append(shade)
+        except Exception as exc:  # noqa: BLE001
+            print("lamp glass failed:", exc)
+    return made
+
+
+def scatter_dressing(shell_specs, texture_dir, seed=0):
+    """Original scatter plus a street that still reads at eye level."""
+    made = list(_ORIG_SCATTER(shell_specs, texture_dir, seed))
+    # the recovered scatter creates bushes/treelines without any material: they
+    # render as engine grey (and look like pale grapes). Bind the right one.
+    foliage = make_material("foliage", texture_dir)
+    stone = make_material("stone", texture_dir)
+    for obj in made:
+        if obj.type != "MESH" or obj.data.materials:
+            continue
+        kind = "stone" if "rock" in obj.name.lower() else "foliage"
+        obj.data.materials.append(stone if kind == "stone" else foliage)
+    for spec in shell_specs or []:
+        try:
+            _street_furniture(spec, texture_dir, made)
+        except Exception as exc:  # noqa: BLE001
+            print("street furniture failed:", exc)
+    print("street: %d props" % (len(made)))
+    return made
+
+
+_NAMESPACE["scatter_dressing"] = scatter_dressing
+sf_legacy.scatter_dressing = scatter_dressing
+
 _ORIG_INTEGRATE = globals()["mode_integrate"]
 
+# ---- render finish --------------------------------------------------------
+# Real-world texture size per material, in metres per UV tile. The worker's
+# metric UV is 1 m/tile, which makes a 1024 px roof texture repeat every metre:
+# ~8 cm tiles, i.e. high-frequency noise that reads as "cardboard". Scaling the
+# UVs by material is the cheapest single upgrade to perceived quality.
+UV_SCALE = {
+    "roof": 2.6, "tile": 2.2, "wood": 1.5, "plaster": 2.6,
+    "stone": 2.2, "concrete": 2.2, "metal": 1.4, "snow": 4.0, "sand": 2.0,
+}
+
+
+def _material_kind(obj):
+    for slot in obj.material_slots:
+        name = str((slot.material.name if slot.material else "") or "")
+        if "_" in name:
+            return name.rsplit("_", 1)[-1].lower()
+    return ""
+
+
+def tune_texture_scale():
+    """Scale metric UVs per material so tiles/bricks/planks are life-sized."""
+    touched = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or obj.get("sf_uv_scaled"):
+            continue
+        factor = UV_SCALE.get(_material_kind(obj), 1.0)
+        if abs(factor - 1.0) < 0.01:
+            continue
+        for layer in obj.data.uv_layers:
+            for datum in layer.data:
+                datum.uv[0] *= factor
+                datum.uv[1] *= factor
+        obj["sf_uv_scaled"] = 1
+        touched += 1
+    return touched
+
+
+def _add_glare(scene):
+    """Fog-glow bloom through the compositor: EEVEE Next has no bloom panel."""
+    try:
+        scene.use_nodes = True
+        tree = scene.node_tree
+        tree.nodes.clear()
+        layers = tree.nodes.new("CompositorNodeRLayers")
+        glare = tree.nodes.new("CompositorNodeGlare")
+        glare.glare_type = "FOG_GLOW"
+        glare.quality = "HIGH"
+        glare.threshold = 1.0
+        glare.size = 7
+        glare.mix = -0.35
+        comp = tree.nodes.new("CompositorNodeComposite")
+        tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+        tree.links.new(glare.outputs["Image"], comp.inputs["Image"])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("glare failed:", exc)
+        return False
+
+
+def _unlink_base_color(mat, bsdf):
+    try:
+        for link in list(mat.node_tree.links):
+            if link.to_socket == bsdf.inputs["Base Color"]:
+                mat.node_tree.links.remove(link)
+    except Exception:
+        pass
+
+
+def _swap_shell_walls():
+    """Plaster walls + timber frame instead of a solid orange wooden box.
+
+    The shell merged its wall meshes into one object with two material slots
+    (stone base + wood walls). On a rustic building the wood slot covers every
+    wall, so the whole house renders as saturated orange. Swapping that slot for
+    plaster keeps the dark timber trim (a different object) and gives the facade
+    the light/dark contrast that reads as architecture.
+    """
+    wall = None
+    swapped = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or not obj.name.startswith("SF_SHELL"):
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or not str(mat.name).lower().endswith("_wood"):
+                continue
+            if wall is None:
+                wall = make_material("plaster", None)
+            slot.material = wall
+            swapped += 1
+    if swapped:
+        print("shell walls: %d wood slot(s) -> plaster" % swapped)
+
+
+def _white_vertex_color(obj):
+    """New meshes must carry a neutral Col attribute: the material multiplies by
+    it, and a missing attribute samples black (the scene goes dark)."""
+    try:
+        mesh = obj.data
+        attr = mesh.color_attributes.get("Col")
+        if attr is None:
+            attr = mesh.color_attributes.new(name="Col", type="BYTE_COLOR", domain="CORNER")
+        for datum in attr.data:
+            datum.color = (1.0, 1.0, 1.0, 1.0)
+    except Exception as exc:  # noqa: BLE001
+        print("vertex colour seed failed:", exc)
+
+
+def _road_curbs():
+    """A road needs an edge. Without a curb a plane of asphalt reads as a rug."""
+    from mathutils import Vector
+
+    stone, metal = [], []
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        if not any(s.material and str(s.material.name).lower().endswith("_asphalt")
+                   for s in obj.material_slots):
+            continue
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        xs = [c.x for c in corners]
+        ys = [c.y for c in corners]
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        w, d = maxx - minx, maxy - miny
+        if w < 1.2 or d < 1.2:
+            continue
+        if w >= d:
+            for y in (miny + 0.09, maxy - 0.09):
+                stone.append(((w, 0.18, 0.15), ((minx + maxx) / 2, y, 0.075), (0, 0, 0)))
+        else:
+            for x in (minx + 0.09, maxx - 0.09):
+                stone.append(((0.18, d, 0.15), (x, (miny + maxy) / 2, 0.075), (0, 0, 0)))
+        # a drain cover: one small dark square makes the surface read as a street
+        metal.append(((0.72, 0.5, 0.025),
+                      ((minx + maxx) / 2 + 0.9, (miny + maxy) / 2, 0.016), (0, 0, 0)))
+    try:
+        if stone:
+            curb = build_boxes_mesh("SF_road_curb", stone, "stone", None, "trim")
+            _white_vertex_color(curb)
+        if metal:
+            detail = build_boxes_mesh("SF_road_detail", metal, "metal", None, "trim")
+            _white_vertex_color(detail)
+    except Exception as exc:  # noqa: BLE001
+        print("road curbs failed:", exc)
+
+
+def _clean_foliage():
+    """Replace the foliage material with a flat dark green.
+
+    The generated foliage texture is a bright leaf pattern; on a 4 m cone at
+    30 m it averages to pale mint, which is why the treeline looked like grapes.
+    A simple dark material with vertex-colour variation reads as a silhouette.
+    """
+    mat = bpy.data.materials.get("SF_foliage_clean")
+    if mat is None:
+        mat = bpy.data.materials.new("SF_foliage_clean")
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf:
+            bsdf.inputs["Base Color"].default_value = (0.022, 0.055, 0.018, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.96
+            if "Metallic" in bsdf.inputs:
+                bsdf.inputs["Metallic"].default_value = 0.0
+    swapped = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            if slot.material and "foliage" in str(slot.material.name).lower():
+                slot.material = mat
+                swapped += 1
+    if swapped:
+        print("foliage: %d slot(s) -> clean green" % swapped)
+
+
+def _tune_materials():
+    """Darken glass and water so they read as materials, not as lit paper.
+
+    The old glass was 16% alpha over a bright world: every window became a white
+    cut-out. A dark base plus a real reflection is what makes a pane read.
+    """
+    for mat in bpy.data.materials:
+        if not mat.use_nodes:
+            continue
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf is None:
+            continue
+        name = str(mat.name or "").lower()
+        try:
+            if name.endswith("_glass"):
+                bsdf.inputs["Base Color"].default_value = (0.09, 0.13, 0.16, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.07
+                if "Alpha" in bsdf.inputs:
+                    bsdf.inputs["Alpha"].default_value = 0.42
+                if "Metallic" in bsdf.inputs:
+                    bsdf.inputs["Metallic"].default_value = 0.0
+            elif name.endswith("_water"):
+                bsdf.inputs["Base Color"].default_value = (0.035, 0.06, 0.075, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.12
+                if "Metallic" in bsdf.inputs:
+                    bsdf.inputs["Metallic"].default_value = 0.0
+            elif "snow" in name:
+                # a 1024 px snow texture at 1 m/tile turns the ground into TV
+                # static; the clean read is a bright, almost textureless surface
+                _unlink_base_color(mat, bsdf)
+                bsdf.inputs["Base Color"].default_value = (0.86, 0.89, 0.93, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.92
+            elif name.endswith("_asphalt"):
+                # the asphalt slot was pointed at plaster_diff (brown): that is
+                # why every road looked like a sheet of cardboard
+                _unlink_base_color(mat, bsdf)
+                bsdf.inputs["Base Color"].default_value = (0.085, 0.09, 0.10, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.95
+            elif "foliage" in name:
+                _unlink_base_color(mat, bsdf)
+                bsdf.inputs["Base Color"].default_value = (0.022, 0.055, 0.018, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.95
+        except Exception:
+            continue
+
+
+def cinematic_finish():
+    """Last pass before the first frame: grade, sampling, shadows, texture scale.
+
+    This runs once per Blender process (each integrate call is its own process),
+    so multi-view renders keep identical settings.
+    """
+    scene = bpy.context.scene
+    _swap_shell_walls()
+    _clean_foliage()
+    _road_curbs()
+    changed = tune_texture_scale()
+    _tune_materials()
+    try:
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "AgX - Medium High Contrast"
+        scene.view_settings.exposure = 0.55
+    except Exception as exc:  # noqa: BLE001
+        print("colour management failed:", exc)
+    try:
+        scene.eevee.taa_render_samples = max(48, int(getattr(scene.eevee, "taa_render_samples", 32)))
+    except Exception:
+        pass
+    for attr, value in (("use_raytracing", True), ("use_shadows", True),
+                        ("use_volumetric_shadows", True), ("shadow_ray_count", 2),
+                        ("shadow_step_count", 8)):
+        try:
+            setattr(scene.eevee, attr, value)
+        except Exception:
+            pass
+    try:
+        scene.eevee.ray_tracing_options.use_denoise = True
+        scene.eevee.ray_tracing_options.resolution_scale = "1"
+    except Exception:
+        pass
+    # a sun without a soft angle casts razor shadows that read as a game engine
+    for light in bpy.data.lights:
+        if light.type == "SUN":
+            try:
+                light.angle = max(float(light.angle or 0.0), math.radians(3.0))
+                light.use_shadow = True
+            except Exception:
+                pass
+    _add_glare(scene)
+    print("cinematic finish: uv-scaled %d meshes" % changed)
+
+
+_ORIG_RENDER_TO = globals()["render_to"]
+_FINISHED = {"done": False}
+
+
+def render_to(path):
+    if not _FINISHED["done"]:
+        try:
+            cinematic_finish()
+        except Exception as exc:  # noqa: BLE001
+            print("cinematic finish failed:", exc)
+        _FINISHED["done"] = True
+    return _ORIG_RENDER_TO(path)
+
+
+_NAMESPACE["render_to"] = render_to
+sf_legacy.render_to = render_to
 
 def mode_integrate(args):
     """Read the layout before the recovered integration runs.

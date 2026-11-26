@@ -198,10 +198,27 @@ def test_components() -> None:
           any("烟囱" in b["label"] for b in roof) and any("老虎窗" in b["label"] for b in roof))
     flat = components.roof_details("townhouse", 9.0, 7.0, 6.4, 1.6, False)
     check("flat roof gets a parapet", any("女儿墙" in b["label"] for b in flat))
+    tiles = [b for b in roof if b["label"] == "瓦垄"]
+    check("gable roof has tile courses", len(tiles) >= 18, str(len(tiles)))
+    check("tile courses follow the slope", max(b["h"] for b in tiles) - min(b["h"] for b in tiles) > 1.0)
+    check("tile courses are pitched", all(b.get("pitch") for b in tiles))
+    check("roof has a gutter", any("檐沟" in b["label"] for b in roof))
+    check("roof has shadow gaps", sum(1 for b in roof if b["label"] == "瓦缝") >= 12)
+    timber = components.pilasters("rustic", 9.0, 7.0, 7.0, 0.0)
+    check("rustic facade gets a timber frame",
+          any("腰梁" in b["label"] for b in timber) and len(timber) >= 12, str(len(timber)))
+    quoins = components.pilasters("townhouse", 9.0, 7.0, 7.0, 0.0)
+    check("townhouse corners get quoins", any("隅石" in b["label"] for b in quoins))
+    ribs = components.pilasters("industrial", 9.0, 7.0, 7.0, 0.0)
+    check("industrial walls get ribs", any("肋条" in b["label"] for b in ribs))
+    check("window has a dark interior", any("窗内暗腔" in b["label"] for b in components.window("rustic", 1.2, 1.5, 0.24)))
 
     balcony = components.balcony("townhouse", 1.4, 0.24)
     check("balcony has a slab and a railing",
           any("阳台板" in b["label"] for b in balcony) and any("栏杆" in b["label"] for b in balcony))
+    check("balcony railing is open, not a panel",
+          sum(1 for b in balcony if "立柱" in b["label"]) >= 7,
+          str(sum(1 for b in balcony if "立柱" in b["label"])))
     awning = components.awning("townhouse", 1.4, 0.24)
     check("awning is pitched", any(b.get("pitch") for b in awning), str([b.get("pitch") for b in awning]))
     check("awning stays on its own facade", all(b["space"] == "side" for b in awning))
@@ -322,6 +339,134 @@ def test_resources() -> None:
     check("free reported", info["free_mib"] <= info["total_mib"])
 
 
+def test_audit() -> None:
+    print("delivery audit")
+    import struct
+    from scene_forge import audit, store
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project = store.Project.create("audit", "测试场景", root=Path(tmp))
+        empty = audit.run(project, {})
+        check("audit returns 8 dimensions", len(empty["dimensions"]) == 8, str(len(empty["dimensions"])))
+        check("empty project is blocked", bool(empty["blockers"]) and empty["score"] < 60,
+              "score=%s" % empty["score"])
+        check("audit writes a markdown report", (project.path / "integrated" / "delivery_report.md").is_file())
+        check("audit writes a licence list", (project.path / "integrated" / "licenses.json").is_file())
+        check("audit grade is A-D", empty["grade"] in ("A", "B", "C", "D"), empty["grade"])
+
+        # a plausible delivered project
+        gltf = json.dumps({"meshes": [{"primitives": [
+            {"attributes": {"TEXCOORD_0": 0, "COLOR_0": 1}}] * 12}],
+            "materials": [{}] * 8, "images": [{}] * 4}).encode()
+        chunk = struct.pack("<I", len(gltf)) + b"JSON" + gltf
+        (project.path / "integrated" / "scene.glb").write_bytes(
+            b"glTF" + struct.pack("<II", 2, 12 + len(chunk)) + chunk)
+        (project.path / "integrated" / "scene.fbx").write_bytes(b"0" * 2048)
+        (project.path / "integrated" / "scene.blend").write_bytes(b"0" * 2048)
+        (project.path / "integrated" / "integrate.jpg").write_bytes(b"0" * 64)
+        objects = [{"id": "o%02d" % i, "label": "建筑" + str(i), "kind": "shell",
+                    "faces": 20000, "materials": ["SF_plaster", "SF_wood"],
+                    "dimensions": [10, 8, 8]} for i in range(6)]
+        objects.append({"id": "trim", "label": "建筑线脚", "kind": "trim", "faces": 2400,
+                        "materials": ["SF_stone"], "dimensions": [12, 9, 10]})
+        objects.append({"id": "dress", "label": "环境植被与碎石", "kind": "dressing", "faces": 3000,
+                        "materials": ["SF_foliage"], "dimensions": [30, 30, 6]})
+        (project.path / "integrated" / "integrated_manifest.json").write_text(json.dumps(
+            {"objects": objects, "missing": []}, ensure_ascii=False), encoding="utf-8")
+        uproject = project.path / "ue" / "Audit.uproject"
+        uproject.parent.mkdir(parents=True, exist_ok=True)
+        uproject.write_text("{}", encoding="utf-8")
+        project.data.update({
+            "selected_image": {"id": "img_01", "file": "images/scene/img_01.png"},
+            "steps": {str(n): {"status": "done"} for n in range(1, 7)},
+            "layout": {
+                "shells": [{"cx": 0, "cy": 0, "width": 10, "depth": 8, "base_z": 0,
+                            "storeys": [3.2, 3.2], "style": "rustic",
+                            "openings": [{"side": "front", "along": i, "width": 1.2,
+                                          "height": 1.4, "sill": 0.95, "storey": 0} for i in range(10)]}],
+                "camera": {"position": [8, -12, 2.0], "look_at": [0, 0, 3.0]},
+                "ground": {"width": 40, "depth": 50},
+            },
+            "models": [{"id": "o01", "provider": "hunyuan", "size": [10, 8, 8], "pos": [0, 0, 4]}],
+            "problems": [],
+            "integrated": {"glb": "integrated/scene.glb", "fbx": "integrated/scene.fbx",
+                           "blend": "integrated/scene.blend", "preview": "integrated/integrate.jpg",
+                           "views": ["integrated/a.jpg", "integrated/b.jpg"],
+                           "manifest": "integrated/integrated_manifest.json"},
+            "engine": {"uproject": str(uproject), "status": "imported",
+                       "lighting": {"time_of_day": "dusk", "fog_density": 0.02},
+                       "preflight_report": {"blockers": 0, "warnings": 0},
+                       "result": {"ok": True, "objects": [{"id": "o01", "placed": True}],
+                                  "steps": [{"step": "lighting"}, {"step": "postprocess"},
+                                            {"step": "nanite"}]}},
+        })
+        project.save()
+        report = audit.run(project, {})
+        check("delivered project scores above 70", report["score"] >= 70, str(report["score"]))
+        check("delivered project is commercial", report["commercial_ready"], str(report["blockers"]))
+        check("delivered project has no blockers", not report["blockers"], str(report["blockers"]))
+        check("stats read the GLB", report["stats"]["uv_ratio"] == 1.0, json.dumps(report["stats"]))
+        check("actions are present", bool(report["actions"]))
+
+
+def test_auto_policy() -> None:
+    print("auto director")
+    import types
+    from scene_forge import auto
+    from scene_forge.providers import imagegen, modelgen
+
+    project = types.SimpleNamespace(data={"description": "雪山脚下的夜市街角"})
+    old_image, old_model = imagegen.comfy_available, modelgen.provider_ready
+    imagegen.comfy_available = lambda _s: (False, "test")
+    modelgen.provider_ready = lambda _s, _p: (False, "")
+    try:
+        pol = auto.policy({"providers": {}, "steps": {}}, project)
+    finally:
+        imagegen.comfy_available, modelgen.provider_ready = old_image, old_model
+    check("policy has a hardware tier", pol["tier"]["tier"] in ("8gb", "16gb", "24gb", "unknown"),
+          pol["tier"]["tier"])
+    check("no ComfyUI falls back to procedural image", pol["image"]["provider"] == "procedural_image")
+    check("no Hunyuan falls back to procedural 3D", pol["models"]["provider"] == "procedural")
+    check("night brief selects the night preset", pol["engine"]["time_of_day"] == "night",
+          pol["engine"]["time_of_day"])
+    check("policy explains its choices", len(pol["notes"]) >= 3)
+
+
+def test_auto_sequence() -> None:
+    print("auto sequence")
+    from scene_forge import auto, store
+    from scene_forge.jobs import Job
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project = store.Project.create("auto", "雪山夜市", root=Path(tmp))
+        calls: list[int] = []
+        originals = {n: getattr(auto.pipeline, "run_step%d" % n) for n in range(1, 7)}
+        original_plan = auto.pipeline.plan_step4
+        original_audit = auto.audit_mod.run
+        try:
+            for n in range(1, 7):
+                setattr(auto.pipeline, "run_step%d" % n,
+                        lambda *a, n=n, **k: calls.append(n) or {"summary": "step%d" % n})
+            auto.pipeline.plan_step4 = lambda *a, **k: project.data.update({"parts": [{"id": "p1"}]}) or {"summary": "plan"}
+            auto.audit_mod.run = lambda *a, **k: {"score": 80, "grade": "B", "blockers": [], "warnings": []}
+            job = Job(project, 1, "auto", "test auto", 6)
+            test_settings = {"env": {}, "providers": {}, "steps": {}}
+            result = auto.run_auto(project, test_settings, {}, job)
+            check("auto runs six steps in order", calls == [1, 2, 3, 4, 5, 6], str(calls))
+            check("auto returns the audit score", result.get("score") == 80, str(result))
+            calls.clear()
+            for n in range(1, 7):
+                project.data.setdefault("steps", {})[str(n)] = {"status": "done"}
+            project.save()
+            auto.run_auto(project, test_settings, {}, Job(project, 1, "auto", "test auto", 6))
+            check("auto skips finished steps", calls == [], str(calls))
+        finally:
+            for n, fn in originals.items():
+                setattr(auto.pipeline, "run_step%d" % n, fn)
+            auto.pipeline.plan_step4 = original_plan
+            auto.audit_mod.run = original_audit
+
+
 def main() -> int:
     test_naming()
     test_library()
@@ -330,6 +475,9 @@ def main() -> int:
     test_unreal_script()
     test_components()
     test_metrology()
+    test_audit()
+    test_auto_policy()
+    test_auto_sequence()
     test_resources()
     print()
     if FAILED:

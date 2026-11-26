@@ -276,7 +276,14 @@ async function tick() {
 
 function notifyJobChange(prev, next) {
   if (prev && !next) {
-    if (prev.status === "done") toast("任务完成", prev.title, "ok");
+    if (prev.status === "done") {
+      if (prev.kind === "auto") {
+        state.step = 6;
+        toast("成片完成", "已生成交付体检，去第 6 步看分数与下一步", "ok");
+      } else {
+        toast("任务完成", prev.title, "ok");
+      }
+    }
     else if (prev.status === "error") toast("任务失败", (prev.error || "").slice(0, 160), "err");
     else if (prev.status === "cancelled") toast("任务已中断", prev.title);
   }
@@ -308,6 +315,7 @@ function signature() {
     parts: (p.parts || []).map((x) => [x.id, x.status, x.duration, x.preview, x.name, x.placement]),
     integrated: p.integrated ? [p.integrated.preview, p.integrated.object_count, (p.integrated.views || []).length] : null,
     engine: p.engine ? [p.engine.status, p.engine.dir, p.engine.result ? 1 : 0] : null,
+    audit: p.audit ? [p.audit.score, p.audit.grade, p.audit.updated_at, p.audit.blockers] : null,
     steps: (p.steps_view || []).map((v) => [v.n, v.status, v.summary, v.locked, v.error]),
     cfg: [cfg.provider, cfg.model, cfg.count, cfg.ratio, cfg.style_spread, cfg.object_limit, cfg.multi_view, cfg.aux_views, cfg.faces, cfg.use_texture, cfg.use_pipeline, cfg.limit, cfg.time_of_day, cfg.light_intensity, cfg.fog_density, cfg.roughness, cfg.fog_color, cfg.project_name, cfg.extra_prompt],
     env: state.env ? state.env.map((e) => e.key + "=" + e.status).join(",") : "?",
@@ -385,6 +393,12 @@ function renderRail() {
 
 function renderHeader() {
   const p = state.project;
+  const autoBtn = $("#autoBtn");
+  if (autoBtn) {
+    autoBtn.disabled = !p;
+    autoBtn.style.display = p ? "" : "none";
+    autoBtn.title = p ? "自动选择档位并跑完六步，最后生成交付体检" : "先建一个工程";
+  }
   $("#overallHair").style.width = (p ? p.overall : 0) + "%";
   if (!p) {
     $("#stageName").textContent = "还没有工程";
@@ -1091,6 +1105,26 @@ function panel6() {
         '<span class="small muted">导入脚本会新建关卡、导入全部网格与贴图、布光、加雾并保存。</span>' +
       "</div>" +
     "</div></div>" +
+    '<div class="card"><div class="card-head"><h3>交付体检</h3><span class="sub">商用交付评分 · 缺什么、能不能交</span><span class="spacer"></span>' +
+      '<button class="btn ghost small" data-action="run-audit">' + (p.audit ? "重新体检" : "开始体检") + "</button>" +
+      '<button class="btn ghost small" data-action="open-report">报告目录</button>' +
+    "</div>" +
+    '<div class="card-body">' +
+      (p.audit
+        ? '<div class="audit-head"><span class="audit-score">' + Number(p.audit.score || 0).toFixed(1) + "</span>" +
+            '<span class="audit-grade is-' + String(p.audit.grade || "d").toLowerCase() + '">' + esc(p.audit.grade || "-") + " 级</span>" +
+            '<span class="audit-sub">' + "资产质量分 · " + (p.audit.commercial_ready ? "达到可交付线" : "未达到可交付线") +
+              " · 阻断 " + (Array.isArray(p.audit.blockers) ? p.audit.blockers.length : Number(p.audit.blockers || 0)) +
+              " · 提示 " + (Array.isArray(p.audit.warnings) ? p.audit.warnings.length : Number(p.audit.warnings || 0)) + "</span></div>" +
+          '<div class="audit-bars">' + (p.audit.dimensions || []).map((d) => {
+            const pct = Math.round((100 * Number(d.points || 0)) / Math.max(1, Number(d.weight || 1)));
+            return '<div class="audit-bar"><span>' + esc(d.label) + "</span><i><b style=\"width:" + pct + '%"></b></i><em>' + Number(d.points || 0).toFixed(1) + "</em></div>";
+          }).join("") + "</div>" +
+          ((p.audit.actions || []).length
+            ? '<ul class="audit-actions">' + p.audit.actions.map((a) => "<li>" + esc(a) + "</li>").join("") + "</ul>"
+            : "")
+        : '<div class="notice info"><b>还没有体检</b><span>体检会检查完整度、真实尺度、几何、材质、光照、引擎交付、性能与许可，并给出下一步清单。第 5 步完成后即可体检。</span></div>') +
+    "</div></div>" +
     '<div class="card"><div class="card-head"><h3>导入状态</h3><span class="sub">' + esc(ENGINE_STATUS[engine.status] || engine.status || "未开始") + "</span><span class=\"spacer\"></span>" +
       '<button class="btn ghost small" data-action="engine-refresh">刷新结果</button></div>' +
       '<div class="card-body">' +
@@ -1504,6 +1538,27 @@ document.addEventListener("click", async (ev) => {
       case "step5-build":
         await startJob(P("/step5/build"), { params: {} }, "融合场景与零件");
         break;
+      case "auto-run": {
+        if (!confirm("一键成片会按本机显存自动选档，依次跑完六步并生成交付体检。已有成果会复用，模型生成可能需要 10–60 分钟。继续？")) break;
+        await startJob(P("/auto"), { params: {} }, "一键成片");
+        break;
+      }
+      case "run-audit": {
+        try {
+          const res = await api(P("/audit"), "POST", {});
+          state.project.audit = res.audit;
+          toast("交付体检完成", Number(res.audit.score).toFixed(1) + " 分 · " + res.audit.grade + " 级");
+          renderAll(true);
+        } catch (err) {
+          toast("体检失败", err.message || String(err), "err");
+        }
+        break;
+      }
+      case "open-report": {
+        const res = await api(P("/open-folder"), "POST", { path: "integrated" });
+        if (!res.ok) toast("打开失败", res.detail, "err");
+        break;
+      }
       case "step6-build": {
         const launch = el.dataset.launch === "1";
         if (launch && !confirm("会启动 Unreal Editor，并在工程里新建 /Game/SceneForge 关卡、导入网格和贴图。首次打开需要编译着色器，可能几分钟。继续？")) break;

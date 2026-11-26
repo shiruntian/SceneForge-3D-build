@@ -16,12 +16,14 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import config, jobs as jobs_mod, library, pipeline, quality, refviews, scatter, store
+from . import audit as audit_mod
+from . import auto as auto_mod
 from .providers import blender as blender_mod
 from .providers import modelgen
 from .providers import resources
 from .providers import unreal
 
-app = FastAPI(title="SceneForge", version="1.0.0")
+app = FastAPI(title="SceneForge", version="1.1.0")
 MANAGER = jobs_mod.JobManager()
 
 
@@ -71,7 +73,7 @@ def _public(project: store.Project) -> dict:
 # -------------------------------------------------------------------- health
 @app.get("/api/health")
 def health():
-    return {"ok": True, "app": "SceneForge", "version": "1.0.0", "time": time.time()}
+    return {"ok": True, "app": "SceneForge", "version": "1.1.0", "time": time.time()}
 
 
 @app.get("/api/resources")
@@ -651,6 +653,42 @@ async def step6(pid: str, payload: dict = Body(default={})):
 def engine_refresh(pid: str):
     project = _project(pid)
     return {"engine": pipeline.refresh_engine(project, _settings())}
+
+
+# ------------------------------------------------------------ delivery / auto
+@app.post("/api/projects/{pid}/audit")
+def run_audit(pid: str):
+    """Score the project as a deliverable and write the report + licences."""
+    project = _project(pid)
+    try:
+        report = audit_mod.run(project, _settings())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="体检失败：" + str(exc)[:200])
+    return {"audit": report}
+
+
+@app.get("/api/projects/{pid}/audit")
+def get_audit(pid: str):
+    project = _project(pid)
+    cached = project.data.get("audit") or {}
+    path = project.abs("integrated/delivery_report.json")
+    if path.is_file():
+        try:
+            return {"audit": json.loads(path.read_text(encoding="utf-8")), "cached": cached}
+        except Exception:  # noqa: BLE001
+            pass
+    return {"audit": None, "cached": cached}
+
+
+@app.post("/api/projects/{pid}/auto")
+async def auto_run(pid: str, payload: dict = Body(default={})):
+    """No-decision path: pick a tier, run 1→6, audit, report."""
+    project = _project(pid)
+    settings = _settings()
+    params = payload.get("params") or payload
+    job = _start(project, 1, "auto", "一键成片",
+                 lambda j: auto_mod.run_auto(project, settings, params, j), 6)
+    return {"job": job.snapshot()}
 
 
 @app.post("/api/projects/{pid}/reset/{step}")

@@ -237,8 +237,10 @@ class Project:
                 return False, "先完成第 3 步模型替换"
             return True, ""
         if n == 5:
-            if not self.data.get("parts"):
-                return False, "先完成第 4 步零件建模"
+            # parts are optional: a scene may be just the massing models and the
+            # parametric shell, so step 5 must not be locked when step 4 is empty
+            if not self.data.get("models") and not (self.data.get("layout") or {}).get("shell"):
+                return False, "先完成第 3 步模型替换（或至少有一个外壳）"
             return True, ""
         if n == 6:
             if not self.data.get("integrated"):

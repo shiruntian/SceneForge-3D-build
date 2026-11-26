@@ -137,7 +137,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "model": "deepseek-flash",
         },
         "hunyuan": {
-            "kind": "3d",
+            "kind": "model3d",
             "label": "Hunyuan3D 本地",
             "url": "http://127.0.0.1:8081",
             "steps": 6,
@@ -145,6 +145,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "guidance": 5.0,
             "faces": 30000,
             "texture": False,
+            "enable_tex": True,
         },
         "tripo": {
             "kind": "model3d",
@@ -152,7 +153,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "base_url": "https://api.tripo3d.ai/v2/openapi",
             "api_key": "",
         },
-        "hunyuan": {"kind": "model3d", "label": "Hunyuan3D 本地", "enable_tex": True},
         "procedural": {"kind": "model3d", "label": "本地程序化建模"},
     },
     "ui": {

@@ -19,6 +19,8 @@ Three styles are supported, chosen from the scene description:
 """
 from __future__ import annotations
 
+import math
+import os
 import random
 
 STYLES = ("rustic", "townhouse", "industrial")
@@ -56,6 +58,25 @@ def _box(u, w, h, su, sw, sh, kind, label, space="side", pitch=0.0):
     return box
 
 
+def _window_interior(width: float, height: float, seed: int = 0) -> list[dict]:
+    """A dark cavity and, sometimes, curtains behind the glass.
+
+    Without something *behind* the pane, an opening reads as a white cut-out:
+    the renderer shows the bright world through 16% alpha, which is why every
+    window in the old previews looked like a hole in a cardboard box.
+    """
+    w = max(0.4, float(width))
+    h = max(0.5, float(height))
+    out = [_box(0, -0.24, h / 2, w + 0.06, 0.05, h + 0.06, "shadow", "窗内暗腔")]
+    rng = random.Random(int(seed) + 91)
+    if rng.random() < 0.62:
+        cw = max(0.14, w * 0.16)
+        for sign in (-1, 1):
+            out.append(_box(sign * (w / 2 - cw / 2 - 0.03), -0.21, h / 2,
+                            cw, 0.035, h * 0.92, "wood", "窗帘"))
+    return out
+
+
 # --------------------------------------------------------------------- windows
 def _frame(width, height, jamb, depth, kind, header="stone"):
     """Jambs, top rail, bottom rail - the box every window variant starts from."""
@@ -86,6 +107,7 @@ def window(style: str, width: float, height: float, wall: float, seed: int = 0) 
         out.append(_box(0, 0, h / 2, w, t + 0.04, 0.05, "metal", "窗棂"))
         out.append(_box(0, 0, h * 0.28, w, t + 0.04, 0.05, "metal", "窗棂"))
         out.append(_box(0, -0.05, h / 2 - 0.02, w - 0.05, 0.03, h - 0.05, "glass", "窗玻璃"))
+        out += _window_interior(w, h, seed)
         out.append(_box(0, 0, -0.04, w + 2 * jamb + 0.1, t + 0.16, 0.08, "stone", "窗台"))
         return out
 
@@ -101,6 +123,7 @@ def window(style: str, width: float, height: float, wall: float, seed: int = 0) 
                             0.14, t * 0.12, shutter_h * 0.86, "wood", "窗扇压条"))
         out.append(_box(0, 0, h / 2, 0.055, t + 0.04, h, "wood", "窗棂"))
         out.append(_box(0, -0.05, h / 2 - 0.02, w - 0.05, 0.03, h - 0.05, "glass", "窗玻璃"))
+        out += _window_interior(w, h, seed)
         out.append(_box(0, 0, -0.045, w + 2 * jamb + 0.12, t + 0.24, 0.09, "stone", "窗台"))
         if rng.random() < 0.5:
             out.append(_box(0, 0.06, h + jamb + 0.08, w + 0.5, t + 0.12, 0.10, "wood", "窗楣"))
@@ -112,6 +135,7 @@ def window(style: str, width: float, height: float, wall: float, seed: int = 0) 
     out.append(_box(0, -0.01, h / 2, 0.06, t + 0.10, h, "wood", "窗棂"))
     out.append(_box(0, -0.01, h * 0.62, w, t + 0.10, 0.06, "wood", "窗棂"))
     out.append(_box(0, -0.05, h / 2 - 0.02, w - 0.05, 0.03, h - 0.05, "glass", "窗玻璃"))
+    out += _window_interior(w, h, seed)
     out.append(_box(0, 0, -0.045, w + 2 * jamb + 0.16, t + 0.30, 0.08, "stone", "窗台"))
     out.append(_box(0, 0, h + jamb + 0.07, w + 2 * jamb + 0.24, t + 0.18, 0.14, "stone", "窗楣"))
     # a shallow reveal above the lintel reads as a moulded hood
@@ -151,8 +175,14 @@ def door(style: str, width: float, height: float, wall: float, seed: int = 0) ->
     # threshold and a step in front: a door that meets the ground flat looks painted on
     out.append(_box(0, 0.12, 0.06, w + 0.5, 0.5, 0.12, "stone", "门槛"))
     out.append(_box(0, 0.34, 0.15, w + 0.8, 0.62, 0.30, "stone", "门前踏步"))
-    if style == "townhouse" and rng.random() < 0.7:
-        out.append(_box(0, 0.16, h + jamb + 0.16, w + 0.7, 0.5, 0.16, "stone", "门头挑檐"))
+    # every entrance gets a canopy: it casts the one shadow that tells the eye
+    # "this is a door" from a distance, whatever the style
+    canopy_kind = {"industrial": "metal", "rustic": "wood"}.get(style, "stone")
+    out.append(_box(0, 0.30, h + jamb + 0.14, w + 0.9, 0.74, 0.10, canopy_kind, "门头挑檐"))
+    out.append(_box(0, 0.66, h + jamb + 0.05, w + 0.9, 0.09, 0.17, canopy_kind, "挑檐封板"))
+    for sign in (-1, 1):
+        out.append(_box(sign * (w / 2 + 0.30), 0.22, h + jamb - 0.10,
+                        0.07, 0.42, 0.07, canopy_kind, "挑檐斜撑"))
     return out
 
 
@@ -183,40 +213,170 @@ def plinth(style: str, width: float, depth: float) -> list[dict]:
     ]
 
 
-def pilasters(style: str, width: float, depth: float, height: float, base_z: float) -> list[dict]:
-    """Corner pilasters (and capitals on the townhouse style)."""
-    if style == "industrial":
-        return []
-    out = []
+def _timber_frame(width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Half-timbering: corner posts, girts and a few studs.
+
+    A rustic wall used to be a single flat plane with two white windows. Dark
+    timber members break that plane into bays and give the facade a scale the eye
+    can read: without them a 11 m wall looks like a 3 m shed blown up.
+    """
+    w, d, h, bz = float(width), float(depth), max(2.4, float(height)), float(base_z)
+    out: list[dict] = []
+    # corner posts
     for sx in (-1, 1):
         for sy in (-1, 1):
-            x = sx * (width / 2 - 0.02)
-            y = sy * (depth / 2 - 0.02)
-            out.append(_box(x, y, base_z + height / 2, 0.26, 0.26, height, "plaster", "转角壁柱", "foot"))
-            if style == "townhouse":
-                out.append(_box(x, y, base_z + height - 0.12, 0.32, 0.32, 0.16, "stone", "柱头", "foot"))
+            out.append(_box(sx * (w / 2 - 0.02), sy * (d / 2 - 0.02), bz + h / 2,
+                            0.24, 0.24, h, "wood", "转角木柱", "foot"))
+    # girts: one per storey plus a low band under the sills
+    levels = [bz + 0.52]
+    bays = max(1, round(h / 3.3))
+    for k in range(1, bays + 1):
+        levels.append(bz + h * k / bays - 0.09)
+    for z in levels:
+        for sy in (-1, 1):
+            out.append(_box(0, sy * (d / 2 + 0.04), z, w + 0.14, 0.11, 0.17, "wood", "腰梁", "foot"))
+        for sx in (-1, 1):
+            out.append(_box(sx * (w / 2 + 0.04), 0, z, 0.11, d + 0.14, 0.17, "wood", "腰梁", "foot"))
+    # studs only near the corners: the middle bays are where the openings live
+    for sx in (-1, 1):
+        out.append(_box(sx * (w / 2 - 0.55), -(d / 2 + 0.04), bz + h / 2,
+                        0.11, 0.10, h, "wood", "木立柱", "foot"))
+        out.append(_box(sx * (w / 2 - 0.55), d / 2 + 0.04, bz + h / 2,
+                        0.11, 0.10, h, "wood", "木立柱", "foot"))
+    for sy in (-1, 1):
+        out.append(_box(-(w / 2 + 0.04), sy * (d / 2 - 0.55), bz + h / 2,
+                        0.10, 0.11, h, "wood", "木立柱", "foot"))
+        out.append(_box(w / 2 + 0.04, sy * (d / 2 - 0.55), bz + h / 2,
+                        0.10, 0.11, h, "wood", "木立柱", "foot"))
+    # eave brackets: they tie the roof to the wall instead of letting it float
+    for sy in (-1, 1):
+        for frac in (-0.36, -0.12, 0.12, 0.36):
+            out.append(_box(w * frac, sy * (d / 2 + 0.12), bz + h - 0.26,
+                            0.13, 0.46, 0.20, "wood", "檐下托木", "foot"))
+    return out
+
+
+def _quoins(width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Alternating stone blocks up each corner (townhouse)."""
+    w, d, h, bz = float(width), float(depth), max(2.4, float(height)), float(base_z)
+    step = max(0.44, min(0.66, h / 14.0))
+    count = max(6, int(h / step))
+    out: list[dict] = []
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for i in range(count):
+                z = bz + (i + 0.5) * h / count
+                if i % 2 == 0:
+                    su, sw = 0.68, 0.30
+                else:
+                    su, sw = 0.30, 0.68
+                out.append(_box(sx * (w / 2 + 0.03), sy * (d / 2 + 0.03), z,
+                                su, sw, h / count * 0.86, "stone", "隅石", "foot"))
+    return out
+
+
+def _industrial_ribs(width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Vertical ribs: a corrugated metal wall instead of a flat grey slab."""
+    w, d, h, bz = float(width), float(depth), max(2.4, float(height)), float(base_z)
+    out: list[dict] = []
+    for sy in (-1, 1):
+        n = max(3, int(w / 1.1))
+        for i in range(1, n):
+            x = -w / 2 + w * i / n
+            out.append(_box(x, sy * (d / 2 + 0.03), bz + h / 2,
+                            0.055, 0.07, h, "metal", "墙面肋条", "foot"))
+    for sx in (-1, 1):
+        n = max(3, int(d / 1.1))
+        for i in range(1, n):
+            y = -d / 2 + d * i / n
+            out.append(_box(sx * (w / 2 + 0.03), y, bz + h / 2,
+                            0.07, 0.055, h, "metal", "墙面肋条", "foot"))
+    return out
+
+
+def pilasters(style: str, width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Corner treatment: timber frame, quoin courses or corrugated ribs.
+
+    This is the one hook the parametric shell calls once with the full building
+    dimensions, so the whole facade rhythm is built here rather than per window.
+    """
+    if style == "industrial":
+        return _industrial_ribs(width, depth, height, base_z)
+    if style == "rustic":
+        return _timber_frame(width, depth, height, base_z)
+    return _quoins(width, depth, height, base_z)
+
+
+def _roof_tiles(width: float, depth: float, roof_z: float, rise: float) -> list[dict]:
+    """Tile courses as pitched slabs laid on both slopes.
+
+    A roof was a single flat prism with a tiled *texture*: from any angle it read
+    as painted cardboard, and it had no silhouette. Real tile courses are a
+    staircase of thin shadows, which is exactly what a few dozen thin boxes give
+    us for free (they are batched into one mesh by the worker).
+    """
+    w, d, z0, r = float(width), float(depth), float(roof_z), max(0.05, float(rise))
+    half = max(0.3, d / 2.0)
+    angle = math.degrees(math.atan2(r, half))
+    slope = math.hypot(half, r)
+    rows = max(10, min(22, int(round(slope / 0.30))))
+    out: list[dict] = []
+    for sign in (-1, 1):
+        for i in range(rows):
+            t = (i + 0.5) / rows
+            y = sign * half * (1.0 - t)
+            # Each course is a little steeper than the roof plane, so its lower
+            # edge tucks under the previous course and its upper edge stands
+            # proud. Without that offset every slab is coplanar with the next and
+            # the roof renders as one smooth sheet (the bug this replaces).
+            z = z0 + r * t + 0.040
+            out.append(_box(0, y, z, w + 0.05, slope / rows * 1.06, 0.115,
+                            os.environ.get("SF_TILE_KIND", "roof"), "瓦垄", "foot",
+                            pitch=-sign * (angle + 5.0)))
+            # a dark strip under each course: the shadow line is what survives
+            # at 20 m, where a 5 cm geometric step is sub-pixel
+            lip = math.radians(angle + 5.0)
+            out.append(_box(0, y + sign * (slope / rows) * 0.53 * math.cos(lip),
+                            z - 0.040,
+                            w + 0.03, 0.05, 0.028, "shadow", "瓦缝", "foot"))
+    # bargeboards along the gable edges, following the slope
+    for sx in (-1, 1):
+        for sign in (-1, 1):
+            out.append(_box(sx * (w / 2 + 0.06), sign * half * 0.5, z0 + r * 0.5,
+                            0.10, slope * 0.99, 0.26, "wood", "山墙封檐板", "foot",
+                            pitch=-sign * angle))
     return out
 
 
 # --------------------------------------------------------------------- roof
 def roof_details(style: str, width: float, depth: float, roof_z: float, rise: float,
                  has_gable: bool = True) -> list[dict]:
-    """Eave, fascia, ridge and (for the townhouse) a dormer and a chimney."""
+    """Eave, fascia, tile courses, ridge and (for the townhouse) a dormer and a chimney."""
     out: list[dict] = []
     w, d = float(width), float(depth)
     if not has_gable:
-        # parapet around a flat roof
+        # flat roof: parapet around the deck, plus membrane seams so the top
+        # surface is not one featureless plane seen from above
         out.append(_box(0, (d + 0.5) / 2 - 0.12, roof_z + 0.34, w + 0.5, 0.24, 0.44, "stone", "女儿墙", "foot"))
         out.append(_box(0, -(d + 0.5) / 2 + 0.12, roof_z + 0.34, w + 0.5, 0.24, 0.44, "stone", "女儿墙", "foot"))
         out.append(_box((w + 0.5) / 2 - 0.12, 0, roof_z + 0.34, 0.24, d + 0.5, 0.44, "stone", "女儿墙", "foot"))
         out.append(_box(-(w + 0.5) / 2 + 0.12, 0, roof_z + 0.34, 0.24, d + 0.5, 0.44, "stone", "女儿墙", "foot"))
+        for i in range(1, 6):
+            y = -d / 2 + d * i / 6
+            out.append(_box(0, y, roof_z + 0.015, w * 0.96, 0.05, 0.03, "metal", "屋面分格缝", "foot"))
         return out
 
     # eaves front and back, with a fascia under them
     for sign in (-1, 1):
         out.append(_box(0, sign * (d / 2 + 0.28), roof_z + 0.02, w + 1.0, 0.56, 0.14, "wood", "檐口", "foot"))
         out.append(_box(0, sign * (d / 2 + 0.52), roof_z - 0.10, w + 1.0, 0.10, 0.18, "wood", "封檐板", "foot"))
+    out += _roof_tiles(w, d, roof_z, rise)
+    # gutters hang just under the tile edge; the corner downpipes connect to them
+    for sign in (-1, 1):
+        out.append(_box(0, sign * (d / 2 + 0.56), roof_z - 0.05, w + 1.0, 0.13, 0.13,
+                        "metal", "檐沟", "foot"))
     out.append(_box(0, 0, roof_z + rise * 0.98, w + 0.6, 0.28, 0.12, "stone", "屋脊", "foot"))
+    out.append(_box(0, 0, roof_z + rise + 0.04, w + 0.72, 0.38, 0.10, "roof", "屋脊压顶", "foot"))
 
     if style in ("townhouse", "rustic") and w > 5.0:
         # chimney: shaft + cap, offset from the ridge so it never looks centred.
@@ -226,9 +386,11 @@ def roof_details(style: str, width: float, depth: float, roof_z: float, rise: fl
         w_off = -d * 0.18
         surface = _roof_surface(rise, d, w_off)
         base = roof_z + surface - 0.4
-        ch_h = max(0.9, rise * 0.85) + surface
-        out.append(_box(cx, w_off, base + ch_h / 2, 0.6, 0.6, ch_h, "stone", "烟囱", "foot"))
-        out.append(_box(cx, w_off, base + ch_h + 0.05, 0.78, 0.78, 0.12, "stone", "烟囱帽", "foot"))
+        # a chimney only has to clear the ridge by a little; the old formula made
+        # a 2.4 m tower on a 1.9 m roof
+        ch_h = max(0.55, rise * 0.45) + surface
+        out.append(_box(cx, w_off, base + ch_h / 2, 0.56, 0.56, ch_h, "stone", "烟囱", "foot"))
+        out.append(_box(cx, w_off, base + ch_h + 0.05, 0.74, 0.74, 0.12, "stone", "烟囱帽", "foot"))
 
     if style == "townhouse" and w > 7.0:
         # one dormer on the front slope
@@ -244,20 +406,32 @@ def roof_details(style: str, width: float, depth: float, roof_z: float, rise: fl
 
 # ------------------------------------------------------- attached components
 def balcony(style: str, width: float, wall: float, seed: int = 0) -> list[dict]:
-    """Projecting balcony: slab, brackets and a railing, in side space."""
+    """Projecting balcony: slab, brackets and an open railing.
+
+    The old railing was one solid panel, which at any distance read as a black
+    box stuck to the facade. A top rail, a bottom rail and a row of balusters
+    give the eye something to see *through*, which is what makes a balcony read.
+    """
     t = max(0.12, float(wall))
     w = max(1.0, float(width))
     rail = "wood" if style == "rustic" else "metal"
+    depth = 0.92
     out = [
-        _box(0, 0.55, -0.06, w + 0.5, 1.10, 0.12, "stone", "阳台板"),
-        _box(0, 1.06, 0.42, w + 0.5, 0.08, 0.84, rail, "阳台栏杆"),
-        _box(-(w / 2 + 0.21), 0.55, 0.42, 0.08, 1.02, 0.84, rail, "阳台侧栏"),
-        _box(w / 2 + 0.21, 0.55, 0.42, 0.08, 1.02, 0.84, rail, "阳台侧栏"),
-        _box(0, 1.07, 0.86, w + 0.62, 0.12, 0.07, "stone", "栏杆压顶"),
+        _box(0, depth * 0.5, -0.06, w + 0.5, depth, 0.12, "stone", "阳台板"),
+        _box(0, depth - 0.04, 0.86, w + 0.5, 0.07, 0.07, rail, "栏杆扶手"),
+        _box(0, depth - 0.04, 0.10, w + 0.5, 0.06, 0.06, rail, "栏杆底座"),
     ]
-    # two vertical bars so the railing reads as a railing, not a panel
+    # balusters: 7 across the front, 3 on each side
+    bays = max(5, min(9, int((w + 0.4) / 0.22)))
+    for i in range(bays):
+        x = -(w + 0.3) / 2 + (w + 0.3) * (i + 0.5) / bays
+        out.append(_box(x, depth - 0.04, 0.48, 0.045, 0.045, 0.76, rail, "栏杆立柱"))
     for sign in (-1, 1):
-        out.append(_box(sign * w * 0.25, 1.06, 0.42, 0.06, 0.07, 0.78, rail, "栏杆立柱"))
+        out.append(_box(sign * (w / 2 + 0.22), depth * 0.55, 0.86, 0.06, depth - 0.12, 0.07,
+                        rail, "阳台侧扶手"))
+        for k in range(3):
+            out.append(_box(sign * (w / 2 + 0.22), 0.18 + (depth - 0.34) * k / 2.0, 0.48,
+                            0.045, 0.045, 0.76, rail, "阳台侧栏"))
     for sign in (-1, 1):
         out.append(_box(sign * w * 0.32, 0.26, -0.24, 0.14, 0.56, 0.34, "metal", "阳台托架"))
     return out
@@ -339,10 +513,10 @@ def chimney_stack(style: str, width: float, depth: float, roof_z: float, rise: f
     w_off = depth * 0.16
     surface = _roof_surface(rise, depth, w_off)
     base = roof_z + surface - 0.35
-    ch_h = max(0.8, rise * 0.7) + surface
+    ch_h = max(0.5, rise * 0.4) + surface
     return [
-        _box(x, w_off, base + ch_h / 2, 0.45, 0.45, ch_h, "stone", "烟囱", "foot"),
-        _box(x, w_off, base + ch_h + 0.04, 0.58, 0.58, 0.10, "stone", "烟囱帽", "foot"),
+        _box(x, w_off, base + ch_h / 2, 0.44, 0.44, ch_h, "stone", "烟囱", "foot"),
+        _box(x, w_off, base + ch_h + 0.04, 0.6, 0.6, 0.10, "stone", "烟囱帽", "foot"),
     ]
 
 

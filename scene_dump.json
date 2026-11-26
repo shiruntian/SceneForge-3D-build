@@ -1,0 +1,340 @@
+[
+ {
+  "name": "GLASS_0_back_3",
+  "kind": "glazing",
+  "label": "None",
+  "mats": [
+   "SF_glass"
+  ],
+  "dims": [
+   2.94,
+   0.03,
+   2.54
+  ]
+ },
+ {
+  "name": "GLASS_1_back_9",
+  "kind": "glazing",
+  "label": "None",
+  "mats": [
+   "SF_glass.001"
+  ],
+  "dims": [
+   2.94,
+   0.03,
+   2.14
+  ]
+ },
+ {
+  "name": "MDL_o03_二层双人床",
+  "kind": "model",
+  "label": "二层双人床",
+  "mats": [
+   "SF_wood"
+  ],
+  "dims": [
+   1.9,
+   2.1,
+   0.55
+  ]
+ },
+ {
+  "name": "MDL_o04_二层木衣柜",
+  "kind": "model",
+  "label": "二层木衣柜",
+  "mats": [
+   "SF_wood.001"
+  ],
+  "dims": [
+   0.45,
+   1.8,
+   1.1
+  ]
+ },
+ {
+  "name": "MDL_o05_一层长条沙发",
+  "kind": "model",
+  "label": "一层长条沙发",
+  "mats": [
+   "SF_wood.002"
+  ],
+  "dims": [
+   1.1,
+   2.2,
+   0.8
+  ]
+ },
+ {
+  "name": "MDL_o06_一层木餐桌",
+  "kind": "model",
+  "label": "一层木餐桌",
+  "mats": [
+   "SF_wood.003"
+  ],
+  "dims": [
+   1.2,
+   0.9,
+   0.75
+  ]
+ },
+ {
+  "name": "PRT_p01_铁艺壁灯",
+  "kind": "part",
+  "label": "铁艺壁灯",
+  "mats": [
+   "SF_metal"
+  ],
+  "dims": [
+   0.3,
+   0.3,
+   0.55
+  ]
+ },
+ {
+  "name": "PRT_p02_木制窗台",
+  "kind": "part",
+  "label": "木制窗台",
+  "mats": [
+   "SF_wood.004"
+  ],
+  "dims": [
+   0.5,
+   0.2,
+   0.3
+  ]
+ },
+ {
+  "name": "PRT_p03_铜质门把手",
+  "kind": "part",
+  "label": "铜质门把手",
+  "mats": [
+   "SF_metal.001"
+  ],
+  "dims": [
+   0.1,
+   0.1,
+   0.2
+  ]
+ },
+ {
+  "name": "PRT_p04_陶瓷花瓶",
+  "kind": "part",
+  "label": "陶瓷花瓶",
+  "mats": [
+   "SF_wood.005"
+  ],
+  "dims": [
+   0.4,
+   0.6,
+   0.4
+  ]
+ },
+ {
+  "name": "PRT_p05_木制书桌",
+  "kind": "part",
+  "label": "木制书桌",
+  "mats": [
+   "SF_wood.006"
+  ],
+  "dims": [
+   1.0,
+   0.5,
+   0.5
+  ]
+ },
+ {
+  "name": "PRT_p06_塑料盆",
+  "kind": "part",
+  "label": "塑料盆",
+  "mats": [
+   "SF_wood.007"
+  ],
+  "dims": [
+   0.3,
+   0.2,
+   0.1
+  ]
+ },
+ {
+  "name": "PRT_p07_铜质挂钩",
+  "kind": "part",
+  "label": "铜质挂钩",
+  "mats": [
+   "SF_metal.002"
+  ],
+  "dims": [
+   0.1,
+   0.1,
+   0.2
+  ]
+ },
+ {
+  "name": "PRT_p08_陶瓷摆件",
+  "kind": "part",
+  "label": "陶瓷摆件",
+  "mats": [
+   "SF_wood.008"
+  ],
+  "dims": [
+   0.2,
+   0.2,
+   0.2
+  ]
+ },
+ {
+  "name": "ROOF_gable",
+  "kind": "roof",
+  "label": "坡屋顶",
+  "mats": [
+   "SF_roof"
+  ],
+  "dims": [
+   6.96,
+   6.9,
+   1.79
+  ]
+ },
+ {
+  "name": "SF_Ground",
+  "kind": "None",
+  "label": "None",
+  "mats": [
+   "SF_Ground_concrete"
+  ],
+  "dims": [
+   160.0,
+   200.0,
+   0.0
+  ]
+ },
+ {
+  "name": "SLAB_0",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_stone"
+  ],
+  "dims": [
+   6.46,
+   6.4,
+   0.24
+  ]
+ },
+ {
+  "name": "SLAB_1",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_stone.001"
+  ],
+  "dims": [
+   6.46,
+   6.4,
+   0.24
+  ]
+ },
+ {
+  "name": "WALL_0_back",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.001"
+  ],
+  "dims": [
+   6.46,
+   0.24,
+   2.6
+  ]
+ },
+ {
+  "name": "WALL_0_front",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster"
+  ],
+  "dims": [
+   6.46,
+   0.24,
+   2.6
+  ]
+ },
+ {
+  "name": "WALL_0_left",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.002"
+  ],
+  "dims": [
+   0.24,
+   6.4,
+   2.6
+  ]
+ },
+ {
+  "name": "WALL_0_right",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.003"
+  ],
+  "dims": [
+   0.24,
+   6.4,
+   2.6
+  ]
+ },
+ {
+  "name": "WALL_1_back",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.005"
+  ],
+  "dims": [
+   6.46,
+   0.24,
+   2.75
+  ]
+ },
+ {
+  "name": "WALL_1_front",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.004"
+  ],
+  "dims": [
+   6.46,
+   0.24,
+   2.75
+  ]
+ },
+ {
+  "name": "WALL_1_left",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.006"
+  ],
+  "dims": [
+   0.24,
+   6.4,
+   2.75
+  ]
+ },
+ {
+  "name": "WALL_1_right",
+  "kind": "shell",
+  "label": "None",
+  "mats": [
+   "SF_plaster.007"
+  ],
+  "dims": [
+   0.24,
+   6.4,
+   2.75
+  ]
+ }
+]

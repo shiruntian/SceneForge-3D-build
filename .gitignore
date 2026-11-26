@@ -1,0 +1,33 @@
+# 运行时产物：可重新生成，体积大，不进版本库
+projects/
+ue/
+integrated/
+temp/
+logs/
+settings.json
+__pycache__/
+*.pyc
+*.blend1
+*.pyo
+
+# 生成资产库（跨工程缓存，可重建）
+assets/library/
+
+# 调试截图与探针产物
+.oil-ui/
+_debug.js
+web/_*.html
+_post_o01.glb
+blender42_screen.png
+crop_roof.png
+flip_side.jpg
+roof_only.jpg
+layout_map_sample.png
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地备份
+*.zip

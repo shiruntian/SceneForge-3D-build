@@ -1,0 +1,448 @@
+"""Settings, provider defaults and environment probing.
+
+Everything here can change at runtime from the UI: the app keeps a single
+settings.json in the project root and every probe reads the *current* value, so
+"检测" always reflects what the user typed rather than what was true at startup.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+SETTINGS_PATH = APP_ROOT / "settings.json"
+WEB_DIR = APP_ROOT / "web"
+BLENDER_SCRIPTS = APP_ROOT / "scene_forge" / "blender_scripts"
+
+STEPS = [
+    {"n": 1, "key": "images", "label": "场景图", "weight": 10},
+    {"n": 2, "key": "blockout", "label": "简模白块", "weight": 15},
+    {"n": 3, "key": "models", "label": "真实模型", "weight": 25},
+    {"n": 4, "key": "parts", "label": "零件批量", "weight": 20},
+    {"n": 5, "key": "integrate", "label": "场景融合", "weight": 20},
+    {"n": 6, "key": "engine", "label": "引擎落地", "weight": 10},
+]
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "version": 1,
+    "env": {
+        "blender_exe": r"E:\blender\blender.exe",
+        "pipeline_dir": r"D:\aimodel\3d-pipeline",
+        "python_exe": sys.executable,
+        "ue_editor": r"D:\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe",
+        "ue_project": "",
+        "comfy_dir": r"D:\aimodel\ComfyUI",
+        "comfy_url": "http://127.0.0.1:8188",
+        # on-demand: start it when an image step needs it; always: keep resident;
+        # never: never start it, fall back to procedural images
+        "comfy_mode": "on-demand",
+        "ollama_url": "http://127.0.0.1:11434",
+        "hunyuan_dir": r"D:\aimodel\Hunyuan3D2\Hunyuan3D2_WinPortable",
+        "hunyuan_url": "http://127.0.0.1:8081",
+        "tripo_key": "",
+        "blender_mcp_host": "127.0.0.1:9876",
+        "projects_root": str(APP_ROOT / "projects"),
+        "engine_root": str(APP_ROOT / "ue"),
+    },
+    "steps": {
+        "1": {
+            "provider": "comfyui",
+            "candidates": 12,
+            "model": "sd_xl_base_1.0.safetensors",
+            "count": 9,
+            "ratio": "16:9",
+            "style_spread": 0.55,
+            "steps": 26,
+            "cfg": 6.5,
+            "extra_prompt": "",
+        },
+        "2": {
+            "provider": "vision",
+            "multi_view": True,
+            "aux_views": 2,
+            "controlnet": False,
+            "model": "deepseek-flash",
+            "object_limit": 16,
+            "exterior_only": True,
+            "extra_prompt": "",
+        },
+        "3": {
+            "provider": "hunyuan",
+            "model": "",
+            "faces": 4000,
+            "use_texture": True,
+            "use_pipeline": True,
+            "extra_prompt": "",
+        },
+        "4": {
+            "provider": "procedural",
+            "model": "",
+            "faces": 2500,
+            "limit": 12,
+            "use_texture": True,
+            "use_pipeline": True,
+            "interval_ms": 0,
+        },
+        "5": {
+            "provider": "ollama",
+            "model": "qwen3-4b-nothink:latest",
+            "extra_prompt": "",
+        },
+        "6": {
+            "provider": "unreal",
+            "model": "",
+            "project_name": "",
+            "time_of_day": "dusk",
+            "light_intensity": 3.14,
+            "fog_density": 0.025,
+            "fog_color": "#8fa4b3",
+            "roughness": 0.62,
+            "import_mode": "fbx",
+        },
+    },
+    "providers": {
+        "comfyui": {"kind": "image", "label": "ComfyUI 本地", "checkpoint": "sd_xl_base_1.0.safetensors"},
+        "openai_image": {
+            "kind": "image",
+            "label": "OpenAI 兼容图像 API",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+            "model": "gpt-image-1",
+        },
+        "procedural_image": {"kind": "image", "label": "本地占位合成（无模型）"},
+        "ollama": {"kind": "llm", "label": "Ollama 本地", "model": "qwen3-4b-nothink:latest"},
+        "openai_chat": {
+            "kind": "llm",
+            "label": "OpenAI 兼容对话 API",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "",
+            "model": "deepseek-flash",
+        },
+        "vision": {
+            "kind": "vision",
+            "label": "视觉模型（读场景图）",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "",
+            "model": "deepseek-flash",
+        },
+        "hunyuan": {
+            "kind": "3d",
+            "label": "Hunyuan3D 本地",
+            "url": "http://127.0.0.1:8081",
+            "steps": 6,
+            "octree": 192,
+            "guidance": 5.0,
+            "faces": 30000,
+            "texture": False,
+        },
+        "tripo": {
+            "kind": "model3d",
+            "label": "Tripo 云端",
+            "base_url": "https://api.tripo3d.ai/v2/openapi",
+            "api_key": "",
+        },
+        "hunyuan": {"kind": "model3d", "label": "Hunyuan3D 本地", "enable_tex": True},
+        "procedural": {"kind": "model3d", "label": "本地程序化建模"},
+    },
+    "ui": {
+        "active_project": None,
+        "appearance": {"mode": "dark", "accent": "ember", "text": "normal"},
+    },
+}
+
+
+# ------------------------------------------------------------------ settings
+def _deep_merge(base: dict, patch: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (patch or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_settings() -> dict[str, Any]:
+    if SETTINGS_PATH.is_file():
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        return _deep_merge(DEFAULT_SETTINGS, data)
+    return copy.deepcopy(DEFAULT_SETTINGS)
+
+
+def save_settings(data: dict[str, Any]) -> dict[str, Any]:
+    merged = _deep_merge(DEFAULT_SETTINGS, data or {})
+    tmp = SETTINGS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, SETTINGS_PATH)
+    return merged
+
+
+def projects_root(settings: dict | None = None) -> Path:
+    s = settings or load_settings()
+    p = Path(s["env"].get("projects_root") or (APP_ROOT / "projects")).expanduser()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+# -------------------------------------------------------------------- probes
+def _nz(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _exe_ok(path: str) -> bool:
+    return bool(path) and Path(path).is_file()
+
+
+def _run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:  # noqa: BLE001
+        return -1, str(exc)
+
+
+def _http_json(url: str, timeout: float = 3.5) -> Any:
+    r = requests.get(url, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _port_open(hostport: str, timeout: float = 1.2) -> bool:
+    try:
+        host, _, port = hostport.rpartition(":")
+        with socket.create_connection((host or "127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def probe_blender(path: str) -> dict:
+    if not _exe_ok(path):
+        return {"status": "off", "detail": "未找到 blender.exe", "hint": "填入 blender.exe 的绝对路径"}
+    code, out = _run([path, "--version"], timeout=30)
+    m = re.search(r"Blender\s+([\d.]+)", out)
+    version = m.group(1) if m else "?"
+    if code != 0 and not m:
+        return {"status": "warn", "detail": out.strip()[-200:] or "无法读取版本"}
+    return {"status": "ok", "version": version, "detail": "Blender " + version}
+
+
+def probe_pipeline(path: str) -> dict:
+    p = Path(path) if path else None
+    forge = p / "forge.py" if p else None
+    post = p / "blender_post.py" if p else None
+    if not p or not p.is_dir():
+        return {"status": "off", "detail": "未找到 3d-pipeline 目录", "hint": "填入包含 forge.py 的目录"}
+    missing = [f.name for f in (forge, post) if f and not f.is_file()]
+    if missing:
+        return {"status": "warn", "detail": "缺少 " + ", ".join(missing)}
+    return {"status": "ok", "detail": "forge.py / blender_post.py 就绪"}
+
+
+def probe_comfy(settings: dict) -> dict:
+    env = settings["env"]
+    url = _nz(env.get("comfy_url"))
+    info: dict[str, Any] = {"url": url}
+    if url:
+        try:
+            stats = _http_json(url.rstrip("/") + "/system_stats")
+            devices = stats.get("devices") or []
+            info["status"] = "ok"
+            info["gpu"] = (devices[0].get("name") if devices else "") or ""
+            info["vram_total"] = devices[0].get("vram_total") if devices else None
+            try:
+                obj = _http_json(url.rstrip("/") + "/object_info/CheckpointLoaderSimple")
+                ckpts = (obj.get("CheckpointLoaderSimple", {}).get("input", {})
+                         .get("required", {}).get("ckpt_name", [[]])[0])
+                info["checkpoints"] = ckpts
+            except Exception:
+                info["checkpoints"] = []
+            info["detail"] = "已连接" + (f" · {info['gpu']}" if info.get("gpu") else "")
+            return info
+        except Exception:
+            info["status"] = "warn"
+            info["detail"] = "接口未响应，请确认 ComfyUI 已启动并放出 /system_stats"
+    else:
+        info["status"] = "off"
+        info["detail"] = "未配置 ComfyUI 地址"
+    if _nz(env.get("comfy_dir")) and Path(_nz(env.get("comfy_dir"))).is_dir():
+        info["hint"] = "目录存在但服务未启动，可点右侧「启动服务」"
+        info["can_launch"] = True
+    return info
+
+
+def probe_ollama(settings: dict) -> dict:
+    url = _nz(settings["env"].get("ollama_url"))
+    if not url:
+        return {"status": "off", "detail": "未配置 Ollama 地址"}
+    try:
+        tags = _http_json(url.rstrip("/") + "/api/tags")
+        models = [m.get("name") for m in tags.get("models", [])]
+        return {"status": "ok", "models": models, "detail": f"已连接 · {len(models)} 个模型"}
+    except Exception:
+        return {"status": "warn", "detail": "接口未响应，请确认 Ollama 正在运行"}
+
+
+def probe_hunyuan(settings: dict) -> dict:
+    env = settings["env"]
+    url = _nz(env.get("hunyuan_url"))
+    info: dict[str, Any] = {"url": url}
+    if url:
+        try:
+            r = requests.get(url.rstrip("/") + "/", timeout=3)
+            info["status"] = "ok" if r.status_code < 500 else "warn"
+            info["detail"] = f"服务在线 (HTTP {r.status_code})"
+            return info
+        except Exception:
+            info["status"] = "warn"
+            info["detail"] = "服务未启动：8081 端口无响应，先运行便携版的 API 启动脚本"
+    else:
+        info["status"] = "off"
+        info["detail"] = "未配置 Hunyuan3D 地址"
+    d = _nz(env.get("hunyuan_dir"))
+    if d and Path(d).is_dir():
+        info["hint"] = "便携版目录存在；运行 WinScripts-Legacy\\zh-cn\\6-启动_API服务模式_带纹理功能.bat 后可用"
+    return info
+
+
+def probe_tripo(settings: dict) -> dict:
+    key = _nz(settings["env"].get("tripo_key"))
+    if not key:
+        return {"status": "off", "detail": "未填写 API Key"}
+    return {"status": "ok", "detail": "已填写 Key（首次生成时验证）"}
+
+
+def probe_ue(settings: dict) -> dict:
+    editor = _nz(settings["env"].get("ue_editor"))
+    if not _exe_ok(editor):
+        return {"status": "off", "detail": "未找到 UnrealEditor.exe", "hint": r"如 D:\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe"}
+    root = Path(editor).parents[2]
+    build = root / "Build" / "Build.version"
+    version = "?"
+    if build.is_file():
+        try:
+            version = json.loads(build.read_text(encoding="utf-8")).get("MajorVersion", "?")
+            minor = json.loads(build.read_text(encoding="utf-8")).get("MinorVersion", 0)
+            version = f"{version}.{minor}"
+        except Exception:
+            version = "?"
+    info = {"status": "ok", "version": version, "engine": str(root), "detail": f"UE {version}"}
+    py_plugin = root / "Plugins" / "Experimental" / "PythonScriptPlugin"
+    info["python_plugin"] = py_plugin.is_dir()
+    if not info["python_plugin"]:
+        alt = root / "Plugins" / "Runtime" / "PythonScriptPlugin"
+        info["python_plugin"] = alt.is_dir()
+    if not info["python_plugin"]:
+        info["status"] = "warn"
+        info["detail"] = f"UE {version} · PythonScriptPlugin 未找到，自动导入不可用"
+    return info
+
+
+def probe_python(settings: dict) -> dict:
+    exe = _nz(settings["env"].get("python_exe")) or sys.executable
+    code, out = _run([exe, "-c", "import sys;print(sys.version.split()[0])"], timeout=15)
+    if code == 0:
+        return {"status": "ok", "version": out.strip(), "detail": "Python " + out.strip()}
+    return {"status": "warn", "detail": out.strip()[-160:] or "无法运行"}
+
+
+def probe_blender_mcp(settings: dict) -> dict:
+    hostport = _nz(settings["env"].get("blender_mcp_host"))
+    if not hostport:
+        return {"status": "off", "detail": "未配置 Blender MCP 端口"}
+    return {
+        "status": "ok" if _port_open(hostport) else "warn",
+        "detail": ("端口在线 " + hostport) if _port_open(hostport) else ("端口未监听 " + hostport + "（可选，不影响命令行驱动）"),
+    }
+
+
+def detect_environment(settings: dict | None = None) -> list[dict]:
+    s = settings or load_settings()
+    entries = [
+        ("blender", "Blender 3D", s["env"].get("blender_exe", ""), probe_blender),
+        ("pipeline", "3D 加工管线 (3d-pipeline)", s["env"].get("pipeline_dir", ""), probe_pipeline),
+        ("comfy", "ComfyUI 图像服务", s["env"].get("comfy_url", ""), lambda _s: probe_comfy(s)),
+        ("ollama", "Ollama 本地大模型", s["env"].get("ollama_url", ""), lambda _s: probe_ollama(s)),
+        ("hunyuan", "Hunyuan3D 模型服务", s["env"].get("hunyuan_url", ""), lambda _s: probe_hunyuan(s)),
+        ("tripo", "Tripo 云端 3D", s["env"].get("tripo_key", ""), lambda _s: probe_tripo(s)),
+        ("ue", "Unreal Engine 5", s["env"].get("ue_editor", ""), lambda _s: probe_ue(s)),
+        ("python", "Python 运行时", s["env"].get("python_exe", ""), lambda _s: probe_python(s)),
+        ("blender_mcp", "Blender MCP 桥接（可选）", s["env"].get("blender_mcp_host", ""), lambda _s: probe_blender_mcp(s)),
+    ]
+    out = []
+    for key, label, path, fn in entries:
+        started = time.time()
+        try:
+            info = fn(path)
+        except Exception as exc:  # noqa: BLE001
+            info = {"status": "warn", "detail": str(exc)[:160]}
+        info.update({"key": key, "label": label, "path": path, "ms": int((time.time() - started) * 1000)})
+        info.setdefault("status", "warn")
+        out.append(info)
+    return out
+
+
+def launch_comfy(settings: dict) -> dict:
+    """Start ComfyUI detached so the image provider becomes usable."""
+    env = settings["env"]
+    comfy_dir = Path(_nz(env.get("comfy_dir")))
+    main = comfy_dir / "main.py"
+    if not main.is_file():
+        return {"ok": False, "detail": "未找到 ComfyUI 目录下的 main.py"}
+    py = comfy_dir / "venv" / "Scripts" / "python.exe"
+    exe = str(py) if py.is_file() else (sys.executable)
+    if _nz(env.get("comfy_url")):
+        try:
+            _http_json(env["comfy_url"].rstrip("/") + "/system_stats", timeout=1.5)
+            return {"ok": True, "detail": "ComfyUI 已在运行"}
+        except Exception:
+            pass
+    log = APP_ROOT / "logs"
+    log.mkdir(exist_ok=True)
+    fh = open(log / "comfy.out.log", "ab")
+    subprocess.Popen(
+        [exe, "-s", str(main), "--listen", "127.0.0.1", "--port", "8188"],
+        cwd=str(comfy_dir),
+        stdout=fh,
+        stderr=fh,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
+    )
+    return {"ok": True, "detail": "已启动 ComfyUI，等待其加载模型（约 10-40 秒）"}
+
+
+def open_path(path: str) -> dict:
+    if not path:
+        return {"ok": False, "detail": "路径为空"}
+    p = Path(path)
+    if not p.exists():
+        return {"ok": False, "detail": "路径不存在：" + str(p)}
+    try:
+        if p.is_dir():
+            os.startfile(str(p))  # noqa: S606  (Windows shell open)
+        else:
+            os.startfile(str(p))
+        return {"ok": True, "detail": str(p)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "detail": str(exc)}

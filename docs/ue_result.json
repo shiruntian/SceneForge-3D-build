@@ -1,0 +1,207 @@
+{
+  "steps": [
+    {
+      "step": "start",
+      "ok": true,
+      "detail": "SfDeliver"
+    },
+    {
+      "step": "level",
+      "ok": true,
+      "detail": "/Game/SceneForge/SceneForge"
+    },
+    {
+      "step": "cleanup",
+      "ok": true,
+      "detail": "31 previous actors removed"
+    },
+    {
+      "step": "textures",
+      "ok": true,
+      "detail": "17 textures configured"
+    },
+    {
+      "step": "meshes",
+      "ok": true,
+      "detail": "25 meshes"
+    },
+    {
+      "step": "terrain_material",
+      "ok": true,
+      "detail": "3 layers"
+    },
+    {
+      "step": "placement",
+      "ok": true,
+      "detail": "25 actors"
+    },
+    {
+      "step": "lighting",
+      "ok": true,
+      "detail": "sun + atmosphere + skylight + fill"
+    },
+    {
+      "step": "fog",
+      "ok": true,
+      "detail": "density 0.028"
+    },
+    {
+      "step": "postprocess",
+      "ok": true,
+      "detail": "dusk preset · manual exposure EV 0.5"
+    },
+    {
+      "step": "nanite",
+      "ok": true,
+      "detail": "25 / 25 meshes"
+    },
+    {
+      "step": "save",
+      "ok": true,
+      "detail": "level saved"
+    },
+    {
+      "step": "done",
+      "ok": true,
+      "detail": "25 objects placed"
+    }
+  ],
+  "warnings": [],
+  "objects": [
+    {
+      "id": "o12",
+      "label": "左侧远山山脊",
+      "placed": true
+    },
+    {
+      "id": "ROOF_flat",
+      "label": "平屋顶",
+      "placed": true
+    },
+    {
+      "id": "ROOF_gable",
+      "label": "坡屋顶",
+      "placed": true
+    },
+    {
+      "id": "SHELL_1_glass",
+      "label": "窗玻璃",
+      "placed": true
+    },
+    {
+      "id": "ROOF_gable_001",
+      "label": "坡屋顶",
+      "placed": true
+    },
+    {
+      "id": "SHELL_2_glass",
+      "label": "窗玻璃",
+      "placed": true
+    },
+    {
+      "id": "ROOF_gable_002",
+      "label": "坡屋顶",
+      "placed": true
+    },
+    {
+      "id": "SHELL_3_glass",
+      "label": "窗玻璃",
+      "placed": true
+    },
+    {
+      "id": "o04",
+      "label": "教堂钟楼",
+      "placed": true
+    },
+    {
+      "id": "o05",
+      "label": "教堂尖塔",
+      "placed": true
+    },
+    {
+      "id": "o07",
+      "label": "拱门前台阶",
+      "placed": true
+    },
+    {
+      "id": "o08",
+      "label": "街边路灯",
+      "placed": true
+    },
+    {
+      "id": "o09",
+      "label": "左侧高树",
+      "placed": true
+    },
+    {
+      "id": "o10",
+      "label": "街尾灌木团",
+      "placed": true
+    },
+    {
+      "id": "o11",
+      "label": "远处树丛",
+      "placed": true
+    },
+    {
+      "id": "o13",
+      "label": "背景森林山丘",
+      "placed": true
+    },
+    {
+      "id": "SF_SHELL_0",
+      "label": "墙体与楼板",
+      "placed": true
+    },
+    {
+      "id": "SF_TRIM_0",
+      "label": "建筑线脚",
+      "placed": true
+    },
+    {
+      "id": "SF_SHELL_1",
+      "label": "墙体与楼板",
+      "placed": true
+    },
+    {
+      "id": "SF_TRIM_1",
+      "label": "建筑线脚",
+      "placed": true
+    },
+    {
+      "id": "SF_SHELL_2",
+      "label": "墙体与楼板",
+      "placed": true
+    },
+    {
+      "id": "SF_TRIM_2",
+      "label": "建筑线脚",
+      "placed": true
+    },
+    {
+      "id": "SF_SHELL_3",
+      "label": "墙体与楼板",
+      "placed": true
+    },
+    {
+      "id": "SF_TRIM_3",
+      "label": "建筑线脚",
+      "placed": true
+    },
+    {
+      "id": "SF_DRESSING_0",
+      "label": "环境植被与碎石",
+      "placed": true
+    }
+  ],
+  "roughness": 0.62,
+  "nanite": 25,
+  "nanite_debug": {
+    "errors": [],
+    "sms": true,
+    "settings": true,
+    "objs": 25,
+    "paths": 0
+  },
+  "ok": true
+}

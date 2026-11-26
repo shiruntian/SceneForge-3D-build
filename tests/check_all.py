@@ -1,0 +1,345 @@
+"""Self-checks for the hardening work. Plain python: python tests/check_all.py"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scene_forge import components, library, metrology, naming, planner  # noqa: E402
+from scene_forge.providers import resources  # noqa: E402
+
+FAILED: list[str] = []
+
+
+def check(name: str, condition, detail: str = "") -> None:
+    if condition:
+        print("  ok   " + name)
+    else:
+        failed = name + ((" :: " + detail) if detail else "")
+        FAILED.append(failed)
+        print("  FAIL " + failed)
+
+
+# --------------------------------------------------------------- naming rules
+def test_naming() -> None:
+    print("naming")
+    check("dots removed", naming.safe_name("sf_treeline_0.001") == "sf_treeline_0_001",
+          naming.safe_name("sf_treeline_0.001"))
+    check("cjk dropped", naming.safe_name("1 层前墙").isascii(), naming.safe_name("1 层前墙"))
+    check("digits prefixed", naming.safe_name("12_SLAB").startswith("n"), naming.safe_name("12_SLAB"))
+    used: set = set()
+    first = naming.unique_name("sf_rock_0", used)
+    second = naming.unique_name("sf_rock_0", used)
+    check("collisions get a suffix", first != second, first + " / " + second)
+    check("stable for same input", naming.safe_name("WALL-0-front") == "WALL-0-front")
+
+
+# ------------------------------------------------------------- asset library
+def test_library() -> None:
+    print("library")
+    settings = {"env": {"library_dir": ""}}
+    with tempfile.TemporaryDirectory() as tmp:
+        settings["env"]["library_dir"] = tmp
+        spec = {"id": "p01", "name": "木箱", "prim": "box", "size": [0.7, 0.6, 0.5],
+                "material": "wood", "detail": "旧木箱"}
+        fp1 = library.fingerprint("part", spec, {"provider": "hunyuan", "faces": 2500})
+        fp2 = library.fingerprint("part", dict(spec), {"provider": "hunyuan", "faces": 2500})
+        check("fingerprint stable", fp1 == fp2, fp1 + " / " + fp2)
+        fp3 = library.fingerprint("part", {**spec, "size": [1.4, 0.6, 0.5]}, {"provider": "hunyuan", "faces": 2500})
+        check("size changes fingerprint", fp1 != fp3)
+        check("miss before store", library.lookup(settings, "part", fp1) is None)
+
+        src = Path(tmp) / "src.glb"
+        src.write_bytes(b"glTF" + b"0" * 4096)
+        preview = Path(tmp) / "src.jpg"
+        preview.write_bytes(b"\xff\xd8" + b"0" * 2048)
+        library.store(settings, "part", fp1, str(src), str(preview), {"provider": "hunyuan", "label": "木箱"})
+        hit = library.lookup(settings, "part", fp1)
+        check("hit after store", bool(hit and Path(hit["model"]).is_file()))
+        out = Path(tmp) / "proj" / "p01.glb"
+        adopted = library.adopt(settings, "part", fp1, out, Path(tmp) / "proj" / "p01.jpg")
+        check("adopt copies the mesh", bool(adopted) and out.is_file() and out.stat().st_size > 1024)
+        stats = library.stats(settings)
+        check("stats counts the entry", stats["entries"] == 1, json.dumps(stats))
+        check("reuse counted", stats["reuse"] == 1, json.dumps(stats))
+
+
+# --------------------------------------------------- downstream invalidation
+def test_reconcile() -> None:
+    print("invalidation")
+    from scene_forge import pipeline
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        obj_a = {"id": "o01", "label": "主楼", "size": [10, 8, 9], "pos": [0, 0, 4.5]}
+        obj_b = {"id": "o02", "label": "侧楼", "size": [6, 6, 6], "pos": [12, 0, 3]}
+        keep = base / "a.glb"
+        keep.write_bytes(b"glTF" + b"0" * 2048)
+
+        project = types.SimpleNamespace()
+        project.path = base
+        project.data = {"models": [
+            {"id": "o01", "status": "done", "file": "a.glb", "sig": pipeline._obj_sig(obj_a)},
+            {"id": "o02", "status": "done", "file": "a.glb", "sig": "stale-sig"},
+        ]}
+        project.abs = lambda rel: (base / rel)
+        project.save = lambda: None
+
+        kept, dropped = pipeline.reconcile_models(project, {"objects": [obj_a, obj_b]})
+        check("moved object is dropped", dropped == 1, str((kept, dropped)))
+        check("untouched object is kept", kept == 1 and project.data["models"][0]["id"] == "o01")
+        kept2, dropped2 = pipeline.reconcile_models(project, {"objects": [obj_a, obj_b]})
+        check("second pass is a no-op", (kept2, dropped2) == (1, 0), str((kept2, dropped2)))
+
+
+# ------------------------------------------------------------- shell planning
+def test_shells() -> None:
+    print("shells")
+    objects = [
+        {"id": "o01", "label": "主转角楼体", "prim": "box", "size": [12, 10, 12], "pos": [-4, 5, 6],
+         "material": "stone", "category": "architecture"},
+        {"id": "o02", "label": "教堂钟楼", "prim": "box", "size": [6, 7, 14], "pos": [13, 21, 7],
+         "material": "stone", "category": "architecture"},
+        {"id": "o03", "label": "左侧远山山脊", "prim": "rock", "size": [30, 26, 16], "pos": [-20, 26, 8],
+         "material": "moss", "category": "terrain"},
+    ]
+    shells = planner._extract_shells(objects)
+    check("body-derived shells exist", len(shells) >= 2, str(len(shells)))
+    covered = any(abs(s["cx"] + 4) < 0.5 and abs(s["cy"] - 5) < 0.5 for s in shells)
+    check("biggest body becomes a shell", covered, json.dumps([(s["cx"], s["cy"]) for s in shells]))
+    with_openings = [s for s in shells if s.get("openings")]
+    check("shells get windows and a door", bool(with_openings), str(len(with_openings)))
+    if with_openings:
+        sides = {op.get("side") for op in with_openings[0]["openings"]}
+        check("openings on several sides", len(sides) >= 2, str(sides))
+        check("one door per shell", sum(1 for op in with_openings[0]["openings"] if op.get("sill") == 0) <= 2)
+
+
+# ------------------------------------------------------------ generated script
+def test_unreal_script() -> None:
+    print("unreal script")
+    from scene_forge.providers import unreal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = {"env": {"engine_root": tmp}, "providers": {}}
+        placeholder = Path(tmp) / "x.fbx"
+        placeholder.write_bytes(b"FBX" + b"0" * 2048)  # preflight requires a real file
+        manifest = {
+            "project_name": "CheckScene", "level_name": "CheckScene",
+            "objects": [{"id": "WALLS_0", "label": "墙体与楼板", "fbx": str(placeholder),
+                         "material": "plaster", "color": [0.8, 0.8, 0.8],
+                         "ue_location": [0, 0, 0], "ue_rotation": [0, 0, 0]}],
+            "textures": [], "texture_files": {},
+            "lighting": {"time_of_day": "dusk", "light_intensity": 4.5, "fog_density": 0.02,
+                         "fog_color": "#8fa4b3", "roughness": 0.6, "r": 255, "g": 186, "b": 132},
+        }
+        prepared = unreal.prepare(settings, "check", "CheckScene", manifest)
+        script = Path(prepared["script"]).read_text(encoding="utf-8")
+        check("master material generated", "make_master_material" in script)
+        check("material instances used", "MaterialInstanceConstantFactoryNew" in script)
+        check("normal sampler fallback", "SAMPLERTYPE_NORMAL" in script)
+        check("asset name is the id", 'task.destination_name = str(obj.get("id"))' in script)
+        check("no label suffix in lookup", 'str(obj.get("label") or "mesh")[:16]' not in script)
+        check("texture colour space configured", "configure_textures" in script and "TC_NORMALMAP" in script)
+        check("nanite configured", "MeshNaniteSettings" in script)
+        check("master material samples the wear attribute",
+              "MaterialExpressionVertexColor" in script and "M_SF_Master_v2" in script)
+        check("three-layer terrain material", "M_SF_Terrain" in script and "GrassTex" in script)
+        worker = (Path(__file__).resolve().parent.parent / "scene_forge" / "blender_scripts"
+                  / "sf_blender.py").read_text(encoding="utf-8")
+        check("scatter is wired into the props path",
+              "build_scatter_object" in worker and "_spec_for_prop" in worker)
+        check("prototype instancing exists", "_instances_from_path" in worker)
+        check("lighting presets present", "LIGHT_PRESETS" in script and "override_bloom_intensity" in script)
+
+        good = unreal.preflight(manifest)
+        check("preflight passes a valid manifest", good["ok"], json.dumps(good["issues"])[:160])
+        bad_manifest = {
+            "objects": [
+                {"id": "a", "fbx": str(Path(tmp) / "missing.fbx"), "ue_location": [0, 0, 0]},
+                {"id": "a", "fbx": str(Path(tmp) / "missing.fbx"), "ue_location": [0, 0, 0]},
+            ],
+            "textures": [],
+        }
+        bad = unreal.preflight(bad_manifest)
+        codes = {i["code"] for i in bad["issues"]}
+        check("preflight blocks missing meshes", not bad["ok"] and "missing_fbx" in codes, str(sorted(codes)))
+        check("preflight catches duplicate ids", "duplicate_id" in codes, str(sorted(codes)))
+        check("preflight warns about textures", "no_textures" in codes, str(sorted(codes)))
+
+
+def test_components() -> None:
+    print("components")
+    check("style from description", components.style_for("雪山脚下的木屋") == "rustic",
+          components.style_for("雪山脚下的木屋"))
+    check("town for a street", components.style_for("城里的老街") == "townhouse")
+    check("industrial for cyber", components.style_for("赛博夜市街角") == "industrial")
+    required = ("u", "w", "h", "su", "sw", "sh", "kind", "label", "space")
+    for style in components.STYLES:
+        win = components.window(style, 1.2, 1.5, 0.24, seed=5)
+        door = components.door(style, 1.2, 2.2, 0.24, seed=5)
+        band = components.storey_band(style, 0.24)
+        check(style + " window has parts", len(win) >= 8, str(len(win)))
+        check(style + " window boxes complete", all(set(required) <= set(b) for b in win))
+        check(style + " no zero-size box",
+              all(b["su"] > 0 and b["sw"] > 0 and b["sh"] > 0 for b in win + door + band))
+        check(style + " door has a step",
+              any("踏步" in b["label"] for b in door), str([b["label"] for b in door][:4]))
+        check(style + " band is side-space", all(b["space"] == "side" for b in band))
+    roof = components.roof_details("townhouse", 9.0, 7.0, 6.4, 1.6, True)
+    check("roof details are footprint-space", all(b["space"] == "foot" for b in roof))
+    check("roof has a chimney and a dormer",
+          any("烟囱" in b["label"] for b in roof) and any("老虎窗" in b["label"] for b in roof))
+    flat = components.roof_details("townhouse", 9.0, 7.0, 6.4, 1.6, False)
+    check("flat roof gets a parapet", any("女儿墙" in b["label"] for b in flat))
+
+    balcony = components.balcony("townhouse", 1.4, 0.24)
+    check("balcony has a slab and a railing",
+          any("阳台板" in b["label"] for b in balcony) and any("栏杆" in b["label"] for b in balcony))
+    awning = components.awning("townhouse", 1.4, 0.24)
+    check("awning is pitched", any(b.get("pitch") for b in awning), str([b.get("pitch") for b in awning]))
+    check("awning stays on its own facade", all(b["space"] == "side" for b in awning))
+    sign = components.shop_sign("townhouse", 1.4, 0.24)
+    check("sign hangs off a bracket", any("支架" in b["label"] for b in sign))
+    pipe = components.downpipe(6.4, u=4.0, w=-3.0)
+    check("downpipe follows its corner", all(b["u"] == 4.0 and b["w"] == -3.0 for b in pipe))
+    check("downpipe runs the full height", max(b["h"] for b in pipe) > 5.5, str(max(b["h"] for b in pipe)))
+    flower = components.flower_box("rustic", 1.2, 0.24)
+    check("flower box has planting", any(b["kind"] == "foliage" for b in flower))
+    ac = components.ac_unit("industrial", 0.24)
+    check("ac unit has a grille", any("格栅" in b["label"] for b in ac))
+    stack = components.chimney_stack("townhouse", 9.0, 7.0, 6.4, 1.6)
+    check("second chimney is offset", any(b["u"] < -0.5 for b in stack), str([b["u"] for b in stack]))
+    check("industrial gets no extra chimney", components.chimney_stack("industrial", 9, 7, 6, 1.6) == [])
+
+
+def test_metrology() -> None:
+    print("metrology")
+    check("12 m splits into 4 floors", metrology.normalise_storeys(12.0) == [3.0, 3.0, 3.0, 3.0],
+          str(metrology.normalise_storeys(12.0)))
+    floors = metrology.normalise_storeys(9.5)
+    check("floors stay in the real band", all(2.7 <= f <= 4.2 for f in floors), str(floors))
+    geo = metrology.camera_geometry({"camera": {"position": [0, -12, 1.7], "look_at": [0, 6, 1.7], "fov": 60}})
+    check("level camera puts the horizon mid-frame", abs(geo["horizon"] - 0.5) < 0.02, str(geo["horizon"]))
+    check("focal length is positive", geo["focal_px"] > 100, str(geo["focal_px"]))
+
+    # --- absolute scale anchor: a 2.05 m door at 10 m, level camera
+    anchor_layout = {
+        "camera": {"position": [0, -10, 1.6], "look_at": [0, 6, 1.6], "fov": 50},
+        "objects": [{"id": "o01", "label": "门", "size": [1.0, 0.2, 2.05], "pos": [0, 0, 1.02]}],
+        "scale_anchor": {"label": "门", "bbox": [0.4, 0.415, 0.2, 0.39], "height_m": 2.05},
+    }
+    geo = metrology.camera_geometry(anchor_layout, (1024, 576))
+    check("level camera horizon is centred", abs(geo["horizon"] - 0.5) < 0.01, str(geo["horizon"]))
+    anchor = metrology.anchor_scale(anchor_layout, (1024, 576))
+    check("anchor solves depth", anchor.get("ok") and 8.5 <= anchor["depth_m"] <= 11.5, json.dumps(anchor))
+    check("anchor recovers the known height",
+          anchor.get("ok") and abs(anchor["estimated_height_m"] - 2.05) < 0.2, json.dumps(anchor))
+    check("scale is ~1 for a correct plan", anchor.get("ok") and abs(anchor["scale"] - 1.0) < 0.1,
+          str(anchor.get("scale")))
+
+    doubled = json.loads(json.dumps(anchor_layout))
+    doubled["scale_anchor"]["height_m"] = 4.1
+    result = metrology.calibrate(doubled, (1024, 576))
+    check("wrong-scale plan is rescaled", doubled["objects"][0]["size"][2] > 3.5,
+          str(doubled["objects"][0]["size"]))
+    check("rescale is logged", any("校正绝对尺度" in a for a in result["adjustments"]),
+          str(result["adjustments"])[:120])
+
+    bad = {"camera": {"position": [0, -10, 1.6], "look_at": [0, 6, 1.6], "fov": 50},
+           "scale_anchor": {"bbox": [0.4, 0.30, 0.2, 0.10], "height_m": 2.05}}
+    above = metrology.anchor_scale(bad, (1024, 576))
+    check("anchor above the horizon is refused", not above.get("ok"), json.dumps(above))
+
+    # the planned camera and the observed horizon can disagree; the frame wins.
+    # Fixture derived from: f=1050 px, camera 2.0 m, door 2.05 m at 10 m,
+    # horizon 0.52 -> base y 0.885, height 0.374
+    tilted = json.loads(json.dumps(anchor_layout))
+    tilted["camera"] = {"position": [0, -10, 2.0], "look_at": [0, 6, 2.8], "fov": 52}
+    tilted["scale_anchor"] = {"label": "门", "bbox": [0.4, 0.511, 0.2, 0.374], "height_m": 2.05}
+    camera_only = metrology.anchor_scale(tilted, (1024, 576))
+    with_hint = metrology.anchor_scale(tilted, (1024, 576), horizon=0.52)
+    check("camera-only horizon gives the wrong scale",
+          camera_only.get("ok") and abs(camera_only["scale"] - 1.0) > 0.12, json.dumps(camera_only))
+    check("vision horizon recovers the right scale",
+          with_hint.get("ok") and abs(with_hint["scale"] - 1.0) < 0.2, json.dumps(with_hint))
+
+    layout = {
+        "camera": {"position": [0, -12, 3.0], "look_at": [0, 6, 2.0], "fov": 50},
+        "shells": [{
+            "cx": 0, "cy": 0, "width": 9, "depth": 7, "base_z": 0,
+            "storeys": [5.4, 5.4],  # implausible: 5.4 m floors
+            "openings": [{"side": "front", "along": 0, "width": 9.0, "height": 4.8, "sill": 0.0, "storey": 0}],
+        }],
+    }
+    result = metrology.calibrate(layout)
+    shell = layout["shells"][0]
+    check("implausible floors are re-split", all(2.7 <= f <= 4.2 for f in shell["storeys"]),
+          str(shell["storeys"]))
+    check("opening is refitted into its storey",
+          shell["openings"][0]["height"] <= shell["storeys"][0] - 0.4,
+          str(shell["openings"][0]))
+    check("opening width is clamped", shell["openings"][0]["width"] <= 3.2, str(shell["openings"][0]["width"]))
+    check("metrology recorded", bool(layout["metrology"].get("focal_px")))
+
+    # ---- scatter: aggregates become many instances -------------------------
+    from scene_forge import scatter as scatter_mod
+
+    grove = {"id": "o06", "label": "右侧雪松林", "prim": "foliage", "size": [8, 8, 14], "pos": [0, 0, 0]}
+    ridge = {"id": "o07", "label": "远处雪山山脊", "prim": "rock", "size": [30, 30, 16], "pos": [0, 0, 0]}
+    plan_a = scatter_mod.plan(grove)
+    plan_b = scatter_mod.plan(grove)
+    check("grove becomes several trees", plan_a["count"] >= 4 and plan_a["prototype"] == "tree",
+          "count=%s" % plan_a["count"])
+    check("scatter plan is deterministic", plan_a["items"] == plan_b["items"])
+    check("trees mix species", len(plan_a["species"]) >= 2, json.dumps(plan_a["species"], ensure_ascii=False))
+    ridge_plan = scatter_mod.plan(ridge)
+    check("ridge becomes rocks", ridge_plan["prototype"] == "rock" and ridge_plan["count"] >= 40,
+          "count=%s" % ridge_plan["count"])
+    check("rocks mix species", len(ridge_plan["species"]) >= 2)
+    check("prototype buckets by species",
+          scatter_mod.prototype_key("右侧雪松林", "tree") == "tree:cedar"
+          and scatter_mod.prototype_key("整片阔叶林", "tree") == "tree:broadleaf"
+          and scatter_mod.prototype_key("远处雪山山脊", "rock") == "rock:boulder")
+    check("roads are not aggregates",
+          not scatter_mod.is_aggregate({"label": "街角近段石板路面", "prim": "plane", "size": [17, 16, 0.15]}))
+    check("adjustments reported", bool(result["adjustments"]), str(result["adjustments"]))
+
+
+def test_resources() -> None:
+    print("resources")
+    info = resources.vram()
+    if info is None:
+        print("  skip (nvidia-smi unavailable)")
+        return
+    check("vram numbers sane", info["used_mib"] >= 0 and info["total_mib"] > 1000, json.dumps(info))
+    check("free reported", info["free_mib"] <= info["total_mib"])
+
+
+def main() -> int:
+    test_naming()
+    test_library()
+    test_reconcile()
+    test_shells()
+    test_unreal_script()
+    test_components()
+    test_metrology()
+    test_resources()
+    print()
+    if FAILED:
+        print("FAILED {} checks".format(len(FAILED)))
+        for item in FAILED:
+            print("  - " + item)
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

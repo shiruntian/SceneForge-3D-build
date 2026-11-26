@@ -1,0 +1,30 @@
+[
+  {
+    "file": "page.png",
+    "state": null,
+    "size": "1440x1000",
+    "zoom": 1,
+    "animationWaitMs": 461,
+    "issues": [],
+    "lint": [
+      {
+        "rule": "contrastLow",
+        "label": "文字对比度不达标（正文低于 3:1，大字低于 2.5:1）",
+        "count": 1,
+        "examples": [
+          "div.pc-desc「雪山脚下的小镇街角：两层木石结构建筑，石板路，门」（2.98:1）"
+        ]
+      },
+      {
+        "rule": "smallText",
+        "label": "文字小于 11px",
+        "count": 4,
+        "examples": [
+          "span.tag「p20261126-totx49」（10.5px）",
+          "span.pill.idle「本地无需选择模型」（10.5px）",
+          "span.pill.idle「未开始」（10.5px）"
+        ]
+      }
+    ]
+  }
+]

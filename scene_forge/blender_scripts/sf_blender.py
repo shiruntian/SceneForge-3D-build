@@ -1076,6 +1076,7 @@ _NAMESPACE["make_terrain"] = make_terrain
 _NAMESPACE["mode_integrate"] = mode_integrate
 sf_core.primitive = primitive
 sf_core.build_single_mesh = build_single_mesh
+sf_core.build_scatter_object = build_scatter_object
 sf_core.make_terrain = make_terrain
 sf_core.mode_integrate = mode_integrate
 bmesh = globals().get("bmesh")

@@ -205,7 +205,7 @@ Hunyuan3D 的 steps/octree、规划器与时段；已完成的步骤会跳过，
 - `scene_forge/blender_scripts/sf_core.py`：**95/95 个顶层函数的源码实现**（材质、几何、参数化外壳、融合、渲染、导出、四种模式、main）。
 - `sf_blender.py`：入口 + 后续增强（树种、街具、材质分级、电影化收尾），**不再 import 任何 `.pyc`**。
 - `sf_legacy.py` / `_recovered/*.pyc`：仅作事故存档，没有调用方。
-- 真实工程第 5 步：42 秒、13 个物体、0 缺失；e2e 与自检全绿。
+- 真实工程第 5 步：23 秒、11 个物体、0 缺失；e2e 与自检全绿。
 - 细节与差异说明：`docs/源码恢复报告.md`；画面对比：`docs/img/round16_compare.jpg`。
 
 ## 已知问题（当前版本）

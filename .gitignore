@@ -5,6 +5,7 @@ integrated/
 temp/
 logs/
 settings.json
+.workbuddy/
 __pycache__/
 *.pyc
 *.blend1

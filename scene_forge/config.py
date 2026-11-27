@@ -78,11 +78,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "extra_prompt": "",
         },
         "3": {
-            "provider": "hunyuan",
+            "provider": "trellis",
             "model": "",
-            "faces": 4000,
+            "faces": 30000,
             "use_texture": True,
-            "use_pipeline": True,
+            # TRELLIS.2 exports clean UVs + baked PBR; a 3d-pipeline retopo
+            # pass would destroy them. The provider also hard-skips it.
+            "use_pipeline": False,
             "extra_prompt": "",
         },
         "4": {
@@ -147,6 +149,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "texture": False,
             "texture_mode": "material",
             "enable_tex": True,
+        },
+        "trellis": {
+            "kind": "model3d",
+            "label": "TRELLIS.2 本地（ComfyUI 原生 PBR）",
+            "url": "http://127.0.0.1:8188",
+            "template": "trellis2_image2model.json",
+            "timeout": 5400,
+            "crop": 512,
+            "target_resolution": 1024,
+            "atlas": 1024,
+            "remesh": 256,
+            "faces": 80000,
+            "normal_map": 1024,
+            "ao": 512,
+            "preview": 512,
         },
         "tripo": {
             "kind": "model3d",
@@ -348,6 +365,43 @@ def probe_hunyuan(settings: dict) -> dict:
     return info
 
 
+TRELLIS_WEIGHT_NAMES = (
+    "diffusion_models/trellis_2_int8_convrot.safetensors",
+    "clip_vision/dino_v3_L_naf_fp32.safetensors",
+    "vae/trellis_2_shape_vae_bf16.safetensors",
+    "vae/trellis_2_texture_vae_bf16.safetensors",
+    "background_removal/birefnet.safetensors",
+)
+
+
+def _trellis_weights_ready(root: str) -> tuple[int, int]:
+    models = Path(root) / "models"
+    have = sum(1 for rel in TRELLIS_WEIGHT_NAMES if (models / rel).is_file())
+    return have, len(TRELLIS_WEIGHT_NAMES)
+
+
+def probe_trellis(settings: dict) -> dict:
+    env = settings["env"]
+    url = _nz(env.get("comfy_url"))
+    root = _nz(env.get("comfy_dir"))
+    info: dict[str, Any] = {"url": url}
+    have, total = _trellis_weights_ready(root) if root else (0, len(TRELLIS_WEIGHT_NAMES))
+    info["weights"] = f"{have}/{total}"
+    tpl = Path(__file__).resolve().parent / "templates" / "trellis2_image2model.json"
+    if have < total or not tpl.is_file():
+        info["status"] = "off"
+        info["detail"] = f"权重 {have}/{total}，未就绪时第 3 步会自动回退程序化建模"
+        return info
+    try:
+        online = requests.get(url.rstrip("/") + "/system_stats", timeout=4).status_code < 500
+    except Exception:  # noqa: BLE001
+        online = False
+    info["status"] = "ok" if online else "warn"
+    info["detail"] = ("ComfyUI 在线，原生 PBR 可用（8 GB 卡实测约 5-20 分钟/件）"
+                      if online else "权重齐全，ComfyUI 未启动；第 3 步会自动拉起")
+    return info
+
+
 def probe_tripo(settings: dict) -> dict:
     key = _nz(settings["env"].get("tripo_key"))
     if not key:
@@ -407,6 +461,7 @@ def detect_environment(settings: dict | None = None) -> list[dict]:
         ("comfy", "ComfyUI 图像服务", s["env"].get("comfy_url", ""), lambda _s: probe_comfy(s)),
         ("ollama", "Ollama 本地大模型", s["env"].get("ollama_url", ""), lambda _s: probe_ollama(s)),
         ("hunyuan", "Hunyuan3D 模型服务", s["env"].get("hunyuan_url", ""), lambda _s: probe_hunyuan(s)),
+        ("trellis", "TRELLIS.2 原生 PBR 3D", s["env"].get("comfy_url", ""), lambda _s: probe_trellis(s)),
         ("tripo", "Tripo 云端 3D", s["env"].get("tripo_key", ""), lambda _s: probe_tripo(s)),
         ("ue", "Unreal Engine 5", s["env"].get("ue_editor", ""), lambda _s: probe_ue(s)),
         ("python", "Python 运行时", s["env"].get("python_exe", ""), lambda _s: probe_python(s)),

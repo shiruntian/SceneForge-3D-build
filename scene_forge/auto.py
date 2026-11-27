@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from . import audit as audit_mod
-from . import pipeline
+from . import config, pipeline
 from .providers import imagegen, modelgen, resources
 
 
@@ -50,6 +50,7 @@ def policy(settings: dict, project) -> dict:
     steps = settings.get("steps") or {}
     image_ok, image_why = imagegen.comfy_available(settings)
     hy_ready, _hy_why = modelgen.provider_ready(settings, "hunyuan")
+    t2_ready, _t2_why = modelgen.provider_ready(settings, "trellis")
     env = settings.get("env") or {}
     comfy_dir = str(env.get("comfy_dir") or "")
     comfy_installed = bool(comfy_dir) and Path(comfy_dir).is_dir()
@@ -70,7 +71,19 @@ def policy(settings: dict, project) -> dict:
         parts = {"limit": 12, "provider": "procedural"}
 
     image_provider = "comfyui" if (image_ok or comfy_installed) else "procedural_image"
-    model_provider = "hunyuan" if (hy_ready or hy_dir) else "procedural"
+    # TRELLIS.2 bakes shape and PBR in the same ComfyUI model, so it is the
+    # preferred local 3D path when its five weights are installed. Hunyuan3D
+    # 2.1 cannot paint on this 8 GB card (see docs/本地3D模型改进方案).
+    t2_weights = False
+    if comfy_installed:
+        have, total = config._trellis_weights_ready(comfy_dir)
+        t2_weights = have == total
+    if t2_ready or t2_weights:
+        model_provider = "trellis"
+    elif hy_ready or hy_dir:
+        model_provider = "hunyuan"
+    else:
+        model_provider = "procedural"
     planner = "vision" if vision_key else "none"
 
     if image_ok:
@@ -79,6 +92,12 @@ def policy(settings: dict, project) -> dict:
         image_note = "ComfyUI（首次需要时自动拉起）"
     else:
         image_note = "本地占位（ComfyUI 不可用：" + str(image_why)[:60] + "）"
+
+    model_note = {
+        "trellis": "3D：TRELLIS.2 原生 PBR（ComfyUI 内烘焙）",
+        "hunyuan": "3D：Hunyuan3D 本地（纹理不可用，参考色补色）",
+        "procedural": "3D：本地程序化（未配置可用 3D 服务）",
+    }[model_provider]
 
     return {
         "tier": hw,
@@ -90,7 +109,7 @@ def policy(settings: dict, project) -> dict:
         "notes": [
             hw["label"],
             "图像：" + image_note,
-            "3D：" + ("Hunyuan3D" if model_provider == "hunyuan" else "本地程序化（未配置 Hunyuan3D）"),
+            model_note,
             "规划：" + ("视觉模型" if planner == "vision" else "本地规则"),
         ],
     }

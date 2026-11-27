@@ -348,6 +348,9 @@ def build_licenses(project) -> dict:
         {"asset": "AI 3D 模型（本地 Hunyuan3D）", "source": "Tencent Hunyuan3D 2.1",
          "license": "Tencent Hunyuan3D 模型许可", "commercial": True,
          "note": "按混元 3D 模型许可使用；分发模型文件前请复核当期条款。"},
+        {"asset": "AI 3D 模型（本地 TRELLIS.2）", "source": "microsoft/TRELLIS.2-4B (ComfyUI 重打包 int8)",
+         "license": "MIT", "commercial": True,
+         "note": "含 DINOv3 图像编码器与 BiRefNet 抠图模型；分发权重前请分别复核其当期条款。形状与 PBR 贴图由同一模型烘焙，非参考照片投影。"},
     ]
     imported = [m for m in (project.data.get("models") or []) if str(m.get("source") or "") == "imported"]
     if imported:

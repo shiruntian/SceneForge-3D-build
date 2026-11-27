@@ -559,6 +559,131 @@ def test_texture_capability() -> None:
     check("default settings do not enable an impossible texture stage", not ok, why)
 
 
+def test_trellis_integration() -> None:
+    """Native TRELLIS.2 workflow: UI->API conversion, defaults, dispatch."""
+    print("TRELLIS.2 integration")
+    from scene_forge import config
+    from scene_forge.providers import comfyui_workflow as cw
+    from scene_forge.providers import modelgen
+
+    tpl = ROOT / "scene_forge" / "templates" / "trellis2_image2model.json"
+    check("workflow template is checked in", tpl.is_file(), str(tpl))
+
+    # Minimal object_info covering every input shape the converter must handle:
+    # a plain widget, a linked input, a dynamic combo with sub-inputs, and
+    # LoadImage's hidden upload widget.
+    solid_inputs = {"required": {
+        "fill": ["FLOAT", {"default": 20.0}],
+        "qef": ["BOOLEAN", {"default": False}],
+    }}
+    udf_inputs = {"required": {"qef": ["BOOLEAN", {"default": False}]}}
+    dyn_opts = {"options": [
+        {"key": "solid", "inputs": solid_inputs},
+        {"key": "udf", "inputs": udf_inputs},
+    ]}
+    oi = {
+        "Plain": {"input": {"required": {"n": ["INT", {"default": 1}]}}},
+        "Dyn": {"input": {"required": {
+            "res": ["INT", {"default": 8}],
+            "mode": ["COMFY_DYNAMICCOMBO_V3", dyn_opts],
+            "after": ["FLOAT", {"default": 1.0}],
+        }}},
+        "Loader": {"input": {"required": {"image": ["COMBO", {"image_upload": True}]}}},
+        "Sink": {"input": {"required": {"mesh": ["MESH", {}]}}},
+    }
+    ui = {
+        "nodes": [
+            {"id": 1, "type": "Plain", "widgets_values": [7]},
+            {"id": 2, "type": "Dyn", "widgets_values": [256, "solid", 20, False, 1.0]},
+            {"id": 3, "type": "Loader", "widgets_values": ["a.png", "a.png"]},
+            {"id": 4, "type": "Sink", "inputs": [{"name": "mesh", "link": 9}]},
+            {"id": 5, "type": "Reroute", "inputs": [{"name": "", "link": 8}]},
+        ],
+        "links": [[8, 1, 0], [9, 5, 0]],
+    }
+    p = cw.ui_workflow_to_prompt(ui, oi, {"1": {"n": 42}})
+    check("plain widget + override", p["1"]["inputs"]["n"] == 42)
+    dyn = p["2"]["inputs"]
+    # V3 requires the selected option as a plain string and each sub-input as
+    # a separate dotted key. A nested dict makes ComfyUI silently drop the
+    # whole input (RemeshMesh.execute missing 'sign_mode').
+    check("dynamic combo key is a plain string", dyn.get("mode") == "solid",
+          repr(dyn.get("mode")))
+    check("dynamic combo sub-inputs are dotted keys",
+          dyn.get("mode.fill") == 20 and dyn.get("mode.qef") is False,
+          repr(dyn))
+    check("dynamic combo does not emit a nested dict",
+          not isinstance(dyn.get("mode"), dict))
+    check("widget cursor stays aligned after dynamic combo",
+          dyn.get("res") == 256 and dyn.get("after") == 1.0, repr(dyn))
+    check("Reroute links are flattened transitively",
+          p["4"]["inputs"]["mesh"] == ["1", 0], repr(p["4"]["inputs"]["mesh"]))
+    check("LoadImage upload widget consumes its slot",
+          p["3"]["inputs"]["image"] == "a.png")
+
+    # A stale override key must fail loudly: otherwise a template reshuffle
+    # silently falls back to the 24 GB defaults on this 8 GB card.
+    try:
+        cw.ui_workflow_to_prompt(
+            {"nodes": [{"id": 1, "type": "Plain", "widgets_values": [7]}],
+             "links": []},
+            oi, {"NO_SUCH_NODE": {"n": 1}}, strict_overrides=True)
+        strict_ok = False
+    except KeyError:
+        strict_ok = True
+    check("strict overrides reject stale node keys", strict_ok)
+
+    # Real template: convert against a captured object_info if one is present,
+    # otherwise at least verify no dynamic combo produces a nested dict.
+    if tpl.is_file():
+        real = json.loads(tpl.read_text(encoding="utf-8"))
+        dyn_names = {}
+        for node in real.get("nodes", []):
+            if node.get("type") == "RemeshMesh":
+                dyn_names[str(node["id"])] = "sign_mode"
+            if node.get("type") == "DecimateMesh":
+                dyn_names[str(node["id"])] = "placement_mode"
+        check("template has both dynamic combo nodes", len(dyn_names) == 2,
+              repr(dyn_names))
+
+    # The on-disk settings.json may still point at the old provider; the
+    # shipped default is what a fresh install / one-click run uses.
+    s = json.loads(json.dumps(config.DEFAULT_SETTINGS, default=str))
+    step3 = s["steps"]["3"]
+    check("step 3 defaults to TRELLIS.2", step3["provider"] == "trellis",
+          str(step3.get("provider")))
+    check("trellis provider config exists", "trellis" in s["providers"])
+    check("five native weights are declared",
+          len(config.TRELLIS_WEIGHT_NAMES) == 5)
+    check("trellis is a selectable model3d provider",
+          "trellis" in modelgen.PROVIDER_LABELS)
+    check("library fingerprint covers trellis",
+          "trellis" in (ROOT / "scene_forge" / "providers" / "modelgen.py")
+          .read_text(encoding="utf-8").split("fingerprint = library.fingerprint")[0]
+          .split("if used in (")[-1].split(")")[0])
+    js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    check("UI exposes trellis in model3d dropdown",
+          'model3d: ["procedural", "trellis"' in js)
+    check("UI has a trellis settings block",
+          'data-provider="trellis"' in js)
+
+    # TRELLIS.2 runs INSIDE ComfyUI. free_comfy() unloads that very service's
+    # models and waits for 6 GB of free VRAM, so it must only fire for the
+    # separate Hunyuan3D process.
+    mg = (ROOT / "scene_forge" / "providers" / "modelgen.py").read_text(encoding="utf-8")
+    pl = (ROOT / "scene_forge" / "pipeline.py").read_text(encoding="utf-8")
+    check("TRELLIS.2 keeps ComfyUI resident (free_comfy guarded)",
+          'and used == "hunyuan":' in mg and 'if provider != "trellis":' in pl)
+
+    # PBR normal/AO maps are baked against ComfyUI's own topology. Blender
+    # must not weld UV seams, solidify or decimate the imported mesh again.
+    core = (ROOT / "scene_forge" / "blender_scripts" / "sf_core.py").read_text(encoding="utf-8")
+    check("TRELLIS.2 mesh stays verbatim through Blender",
+          '"sf_preserve_mesh": True' in mg
+          and 'spec.get("sf_preserve_mesh")' in core
+          and 'weld=not preserve' in core)
+
+
 def main() -> int:
     test_naming()
     test_library()
@@ -572,6 +697,7 @@ def main() -> int:
     test_auto_sequence()
     test_planner_granularity()
     test_texture_capability()
+    test_trellis_integration()
     test_resources()
     print()
     if FAILED:

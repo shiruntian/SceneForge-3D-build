@@ -2,6 +2,7 @@
 
     procedural -> Blender builds a shaped mesh locally (always available)
     hunyuan    -> local Hunyuan3D api_server.py (image -> textured mesh)
+    trellis    -> ComfyUI 0.41 native TRELLIS.2 (image -> shaped + baked PBR mesh)
     tripo      -> Tripo cloud API v2 (image -> mesh)
 
 Every path ends in the same place: a normalised .glb with a preview render,
@@ -15,6 +16,8 @@ import base64
 import io
 import json
 import os
+import re
+import shutil
 import time
 import zipfile
 from pathlib import Path
@@ -29,6 +32,7 @@ PROVIDER_LABELS = {
     "procedural": "本地程序化建模",
     "hunyuan": "Hunyuan3D 本地",
     "tripo": "Tripo 云端",
+    "trellis": "TRELLIS.2 本地（ComfyUI 原生 PBR）",
 }
 
 
@@ -55,6 +59,8 @@ def provider_ready(settings: dict, provider: str) -> tuple[bool, str]:
         if not key:
             return False, "未填写 Tripo API Key"
         return True, ""
+    if provider == "trellis":
+        return trellis_ready(settings)
     return False, "未知的 3D 生成服务：" + str(provider)
 
 
@@ -536,6 +542,145 @@ def _tripo_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, l
     raise LLMError("Tripo 任务超时")
 
 
+# ComfyUI 0.41 ships a dependency-free PyTorch implementation of TRELLIS.2.
+# These are the five repackaged weights the native image2model workflow needs;
+# the int8 diffusion model keeps the 8 GB card within budget.
+TRELLIS_WEIGHTS = {
+    "diffusion_models/trellis_2_int8_convrot.safetensors": 5253048192,
+    "clip_vision/dino_v3_L_naf_fp32.safetensors": 1215214176,
+    "vae/trellis_2_shape_vae_bf16.safetensors": 1095844024,
+    "vae/trellis_2_texture_vae_bf16.safetensors": 948461364,
+    "background_removal/birefnet.safetensors": 444473596,
+}
+
+
+def trellis_ready(settings: dict) -> tuple[bool, str]:
+    """ComfyUI online plus all five native TRELLIS.2 weights present."""
+    env = settings.get("env") or {}
+    url = (env.get("comfy_url") or "http://127.0.0.1:8188").rstrip("/")
+    root = Path(str(env.get("comfy_dir") or ""))
+    if not root.is_dir():
+        return False, "未配置 ComfyUI 目录"
+    missing = []
+    for rel, size in TRELLIS_WEIGHTS.items():
+        p = root / "models" / rel
+        if not p.is_file() or (size and p.stat().st_size < size * 0.98):
+            missing.append(Path(rel).name)
+    if missing:
+        return False, "缺少 TRELLIS.2 权重：" + ", ".join(missing[:3])
+    tpl = _trellis_template(settings)
+    if not tpl.is_file():
+        return False, "缺少工作流模板 " + tpl.name
+    try:
+        r = requests.get(url + "/system_stats", timeout=6)
+        if r.status_code >= 500:
+            return False, f"ComfyUI 返回 {r.status_code}"
+    except Exception:  # noqa: BLE001
+        return False, "ComfyUI 未启动（端口 8188）"
+    return True, ""
+
+
+def _trellis_template(settings: dict) -> Path:
+    name = str((settings.get("providers", {}).get("trellis") or {}).get("template")
+               or "trellis2_image2model.json")
+    return Path(__file__).resolve().parents[1] / "templates" / name
+
+
+def _trellis_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, log,
+                      overrides: dict | None = None) -> dict:
+    """Run ComfyUI's native TRELLIS.2 workflow and return a textured GLB.
+
+    Unlike Hunyuan3D 2.1's paint stage (21 GB VRAM, missing weights, blocked
+    HF), this is a single ComfyUI service: shape + PBR texture are baked by the
+    same model, so there is no "photo smeared onto the wrong geometry" problem.
+    The 8 GB tuning is applied as node overrides on the official template.
+    """
+    from .comfyui_workflow import ui_workflow_to_prompt
+
+    env = settings.get("env") or {}
+    cfg = {**(settings.get("providers", {}).get("trellis") or {}),
+           **{k: v for k, v in (overrides or {}).items() if v not in (None, "")}}
+    url = (env.get("comfy_url") or "http://127.0.0.1:8188").rstrip("/")
+    root = Path(str(env.get("comfy_dir") or ""))
+    ok, why = trellis_ready(settings)
+    if not ok:
+        raise RuntimeError("TRELLIS.2 不可用：" + why)
+
+    oid = re.sub(r"[^A-Za-z0-9_]", "", str(spec.get("id") or "asset"))[:24] or "asset"
+    stamp = str(int(time.time()))
+    image_name = f"sf_t2_{oid}_{stamp}.png"
+    input_dir = root / "input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ref_path, input_dir / image_name)
+
+    stem = f"sf_t2_{oid}_{stamp}"
+    prefix = "3d/" + stem
+    crop = int(cfg.get("crop") or 512)
+    preview = int(cfg.get("preview") or 512)
+    tune = {
+        # Prefer class_type keys: they survive a ComfyUI template node-id
+        # reshuffle. PrimitiveInt appears twice in the template, so that one
+        # has to stay pinned to its id.
+        "LoadImage": {"image": image_name},
+        "ImageCropToMask": {"width": crop, "height": crop},
+        "Trellis2UpsampleStage": {"target_resolution": max(1024, int(cfg.get("target_resolution") or 1024))},
+        "288": {"value": max(64, int(cfg.get("atlas") or 1024))},
+        "RemeshMesh": {"resolution": max(32, int(cfg.get("remesh") or 256)),
+                       "precluster_max_verts": 2000000},
+        "DecimateMesh": {"target_face_count": max(1000, int(cfg.get("faces") or 80000))},
+        "BakeNormalMapFromMesh": {"resolution": max(64, int(cfg.get("normal_map") or 1024))},
+        "BakeAmbientOcclusion": {"resolution": max(64, int(cfg.get("ao") or 512)), "samples": 32},
+        "Save3DAdvanced": {"filename_prefix": prefix, "width": preview, "height": preview},
+    }
+    ui = json.loads(_trellis_template(settings).read_text(encoding="utf-8"))
+    object_info = requests.get(url + "/object_info", timeout=90).json()
+    prompt = ui_workflow_to_prompt(ui, object_info, tune, strict_overrides=True)
+
+    log("TRELLIS.2 生成中（4 次采样 + 网格烘焙，8 GB 卡约 5-20 分钟）…")
+    r = requests.post(url + "/prompt", json={"prompt": prompt}, timeout=90)
+    if r.status_code != 200:
+        raise RuntimeError(f"ComfyUI 拒绝工作流：{r.status_code} {r.text[:300]}")
+    pid = (r.json() or {}).get("prompt_id")
+    if not pid:
+        raise RuntimeError("ComfyUI 未返回 prompt_id")
+
+    deadline = time.time() + int(cfg.get("timeout") or 5400)
+    errors: list[str] = []
+    while time.time() < deadline:
+        time.sleep(8)
+        try:
+            rec = (requests.get(url + "/history/" + pid, timeout=30).json() or {}).get(pid) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        status = rec.get("status") or {}
+        for msg in status.get("messages") or []:
+            if msg[0] in ("execution_error", "execution_interrupted"):
+                errors.append(json.dumps(msg[1], ensure_ascii=False)[:400])
+        if status.get("completed") or status.get("status_str") in ("error", "success"):
+            break
+    else:
+        raise RuntimeError("TRELLIS.2 生成超时")
+
+    output_dir = root / "output" / "3d"
+    glbs = sorted(output_dir.glob(stem + "*.glb"),
+                  key=lambda p: p.stat().st_mtime, reverse=True) if output_dir.is_dir() else []
+    if errors:
+        raise RuntimeError("TRELLIS.2 执行失败：" + " | ".join(errors[:2]))
+    if not glbs:
+        raise RuntimeError("TRELLIS.2 没有导出 GLB（查看 ComfyUI 日志）")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(glbs[0], out_path)
+    try:
+        (input_dir / image_name).unlink()
+    except Exception:  # noqa: BLE001
+        pass
+    textured = _glb_has_texture(out_path)
+    if not textured:
+        log("TRELLIS.2 导出的 GLB 未带贴图，下游会用参考色 PBR 补色")
+    return {"ok": True, "path": str(out_path), "provider": "trellis",
+            "textured": textured, "source_glb": str(glbs[0])}
+
+
 def build_procedural(settings: dict, spec: dict, kind: str, out_dir: Path, texture_dir: str,
                      preview_path: Path, log=lambda m: None) -> dict:
     spec_file = out_dir / f"{spec.get('id')}_spec.json"
@@ -579,6 +724,12 @@ def generate(
     if not ready and provider == "hunyuan":
         ensure_hunyuan(settings, log)
         ready, why = provider_ready(settings, provider)
+    if not ready and provider == "trellis":
+        # TRELLIS.2 lives inside ComfyUI, so the service itself is the model.
+        # Bringing it up here means a cold boot still succeeds instead of
+        # silently falling back to a placeholder mesh.
+        imagegen.ensure_comfy(settings, log, timeout=240)
+        ready, why = provider_ready(settings, provider)
     if not ready:
         notes.append(f"{PROVIDER_LABELS.get(provider, provider)} 不可用（{why}），已回退本地程序化建模")
         used = "procedural"
@@ -586,20 +737,25 @@ def generate(
     # flat or paper-thin things (roads, signs, decals) come out as broken slabs
     size = [float(v) for v in (spec.get("size") or [1, 1, 1])]
     thin = min(size) < 0.35 or (spec.get("prim") == "plane")
-    if thin and used in ("hunyuan", "tripo"):
+    if thin and used in ("hunyuan", "tripo", "trellis"):
         notes.append(f"{PROVIDER_LABELS.get(used, used)} 不适合平面/薄片，改用程序化几何")
         used = "procedural"
 
     # ---- asset library: never pay the GPU twice for the same asset spec -----
     fingerprint = ""
-    if used in ("hunyuan", "tripo") and use_library and library.enabled(settings):
-        fingerprint = library.fingerprint(
-            kind,
-            spec,
-            {"provider": used, "faces": int(faces), "texture": bool(use_texture),
-             "texture_mode": str((settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto"),
-             **(overrides or {})},
-        )
+    if used in ("hunyuan", "tripo", "trellis") and use_library and library.enabled(settings):
+        # TRELLIS.2 costs 5-20 minutes per asset on an 8 GB card: caching is
+        # not an optimisation here, it is the difference between a usable
+        # pipeline and re-running the whole job for every scene.
+        t2 = settings.get("providers", {}).get("trellis") or {}
+        texture_cfg = {"provider": used, "faces": int(faces), "texture": bool(use_texture)}
+        if used == "trellis":
+            texture_cfg.update({k: t2.get(k) for k in
+                                ("target_resolution", "atlas", "remesh", "normal_map", "ao", "faces")})
+        else:
+            texture_cfg["texture_mode"] = str(
+                (settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto")
+        fingerprint = library.fingerprint(kind, spec, {**texture_cfg, **(overrides or {})})
         adopted = library.adopt(settings, kind, fingerprint, out_dir / f"{oid}.glb", preview_path)
         if adopted:
             meta = adopted.get("meta") or {}
@@ -618,12 +774,16 @@ def generate(
 
     raw_mesh = ""
     textured = False
-    if used in ("hunyuan", "tripo"):
+    if used in ("hunyuan", "tripo", "trellis"):
         ref_dir = out_dir.parent / "refs"
         ref_dir.mkdir(parents=True, exist_ok=True)
         ref = generate_reference(settings, {**spec, "palette": spec.get("palette") or []},
                                  ref_dir / f"{oid}_ref.png", log=log)
-        if ref.get("provider") != "cached":
+        # Hunyuan3D is a SEPARATE process that needs the whole 8 GB, so the
+        # SDXL reference model must be unloaded first. TRELLIS.2 runs INSIDE
+        # ComfyUI: unloading its models here would just force a 9 GB reload,
+        # and wait_free(6000) assumes a different process owns the VRAM.
+        if ref.get("provider") != "cached" and used == "hunyuan":
             free_comfy(settings, log)
         if not ref.get("path"):
             notes.append("参考图生成失败，已回退本地程序化建模")
@@ -632,6 +792,8 @@ def generate(
             try:
                 if used == "hunyuan":
                     res = _hunyuan_generate(settings, ref["path"], spec, raw_dir / f"{oid}_raw.glb", log, overrides)
+                elif used == "trellis":
+                    res = _trellis_generate(settings, ref["path"], spec, raw_dir / f"{oid}_raw.glb", log, overrides)
                 else:
                     res = _tripo_generate(settings, ref["path"], spec, raw_dir / f"{oid}_raw.glb", log)
                 raw_mesh = res["path"]
@@ -647,7 +809,9 @@ def generate(
 
     if raw_mesh:
         processed = raw_mesh
-        if use_pipeline:
+        # TRELLIS.2 already produced clean UVs and baked PBR maps; a retopo
+        # pass would throw those away, so keep the mesh exactly as exported.
+        if use_pipeline and used != "trellis":
             out = raw_dir / f"{oid}_post.glb"
             post = blender_mod.run_pipeline_post(settings, raw_mesh, str(out), max(500, int(faces)), True, log=log)
             if post.get("ok"):
@@ -658,6 +822,13 @@ def generate(
         spec_path = out_dir / f"{oid}_spec.json"
         if ref.get("path"):
             spec = {**spec, "ref_image": ref["path"]}
+        if used == "trellis":
+            # ComfyUI already remeshed, unwrapped, decimated and baked PBR
+            # against this exact topology. Tell Blender to keep the mesh
+            # verbatim: welding UV seams or decimating again would invalidate
+            # the normal/AO maps and re-introduce the texture mismatch.
+            spec = {**spec, "faces": max(int(spec.get("faces") or 0), 30000),
+                    "sf_preserve_mesh": True}
         mode = str((settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto").lower()
         if not use_texture:
             mode = "material"
@@ -689,7 +860,7 @@ def generate(
             )
             result.update({"provider": used, "notes": notes, "preview": str(preview_path)})
             # file the finished mesh so any project can skip the GPU next time
-            if fingerprint and used in ("hunyuan", "tripo"):
+            if fingerprint and used in ("hunyuan", "tripo", "trellis"):
                 library.store(
                     settings,
                     kind,

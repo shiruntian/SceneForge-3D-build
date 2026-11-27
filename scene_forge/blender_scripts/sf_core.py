@@ -1451,8 +1451,13 @@ def png_seed(text: str) -> int:
 
 
 # ------------------------------------------------------------------ imports
-def import_mesh_any(path, label="imported"):
-    """Import glb/gltf/fbx/obj/ply/stl, weld and return one mesh object."""
+def import_mesh_any(path, label="imported", weld=True):
+    """Import glb/gltf/fbx/obj/ply/stl and return one mesh object.
+
+    ``weld=False`` keeps the generator's own topology. This matters for
+    TRELLIS.2: its PBR normal/AO maps were baked against that exact topology,
+    and remove_doubles would collapse coincident vertices across UV seams.
+    """
     before = set(bpy.context.scene.objects)
     ext = os.path.splitext(str(path))[1].lower()
     if ext in (".glb", ".gltf"):
@@ -1483,17 +1488,19 @@ def import_mesh_any(path, label="imported"):
     obj.name = safe_name(label or "imported")
     # glTF is flat-shaded by default: every face becomes its own island unless
     # the vertices are welded. The old pipeline lost 90% of a model to this.
-    try:
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="SELECT")
-        bpy.ops.mesh.remove_doubles(threshold=1e-4)
-        bpy.ops.mesh.normals_make_consistent(inside=False)
-        bpy.ops.object.mode_set(mode="OBJECT")
-    except Exception:
+    # Generators that baked PBR against their own UV layout must opt out.
+    if weld:
         try:
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.remove_doubles(threshold=1e-4)
+            bpy.ops.mesh.normals_make_consistent(inside=False)
             bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
-            pass
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:
+                pass
     bpy.context.view_layer.update()
     return obj
 
@@ -2536,11 +2543,17 @@ def build_single_mesh(spec, texture_dir=None, raw_path=None, use_texture=True):
     oid = str(spec.get("id") or "obj")
     size = spec.get("size") or [1, 1, 1]
     if raw_path and os.path.isfile(str(raw_path)):
-        obj = import_mesh_any(raw_path, "SF_" + oid)
-        if not _is_closed(obj):
-            solidify_voxel(obj, max(4000, int(spec.get("faces") or 12000)))
-        keep_largest_component(obj)
-        _decimate_to(obj, int(spec.get("faces") or 12000))
+        # TRELLIS.2 already remeshed, unwrapped, decimated and baked PBR maps
+        # against this exact topology. Re-welding, re-meshing or decimating here
+        # would invalidate the normal map and stretch the UVs. Keep the mesh as
+        # exported and only normalise its scale.
+        preserve = bool(spec.get("sf_preserve_mesh"))
+        obj = import_mesh_any(raw_path, "SF_" + oid, weld=not preserve)
+        if not preserve:
+            if not _is_closed(obj):
+                solidify_voxel(obj, max(4000, int(spec.get("faces") or 12000)))
+            keep_largest_component(obj)
+            _decimate_to(obj, int(spec.get("faces") or 12000))
         _shade_smooth(obj)
         normalise_to_size(obj, size)
         ref = str(spec.get("ref_image") or "")

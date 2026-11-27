@@ -656,7 +656,7 @@ def run_step3(project, settings, params, job) -> dict:
         # the old assemble preview belongs to a run whose models no longer exist
         project.data["models_preview"] = {}
 
-    if provider in ("hunyuan", "tripo"):
+    if provider in ("hunyuan", "tripo", "trellis"):
         refs_dir = project.dir("models/scene/refs")
         refs_dir.mkdir(parents=True, exist_ok=True)
         pending = []
@@ -706,7 +706,8 @@ def run_step3(project, settings, params, job) -> dict:
             leftover = [o for o in pending if not (refs_dir / f"{o['id']}_ref.png").is_file()]
             if leftover:
                 job.say(f"再批量生成 {len(leftover)} 张参考图（ComfyUI）…")
-                if provider == "hunyuan":
+                if provider in ("hunyuan", "trellis"):
+                    # both need ComfyUI resident for the reference-image pass
                     resources.bring(settings, "comfy", log_fn(job))
                 try:
                     imagegen.ensure_comfy(settings, log_fn(job))
@@ -721,11 +722,20 @@ def run_step3(project, settings, params, job) -> dict:
                         modelgen.generate_reference(settings, spec, refs_dir / f"{obj['id']}_ref.png", log=log_fn(job))
                     except Exception as exc:  # noqa: BLE001
                         log_fn(job)(f"{obj['label']} 参考图失败：{str(exc)[:100]}")
-                modelgen.free_comfy(settings, log_fn(job))
+                # TRELLIS.2 keeps using this very ComfyUI process for the mesh
+                # pass; only Hunyuan3D (a separate process) needs SDXL evicted.
+                if provider != "trellis":
+                    modelgen.free_comfy(settings, log_fn(job))
         if provider == "hunyuan":
             # the two services cannot share this GPU: unload ComfyUI entirely
             resources.bring(settings, "hunyuan", log_fn(job))
             modelgen.ensure_hunyuan(settings, log_fn(job))
+        elif provider == "trellis":
+            # TRELLIS.2 runs INSIDE ComfyUI. free_comfy above only unloads the
+            # SDXL weights, the service itself must stay alive; bring("comfy")
+            # evicts Hunyuan3D without ever killing the ComfyUI process.
+            resources.bring(settings, "comfy", log_fn(job))
+            imagegen.ensure_comfy(settings, log_fn(job), timeout=240)
 
     for obj in targets:
         job.checkpoint()
@@ -741,7 +751,7 @@ def run_step3(project, settings, params, job) -> dict:
         preview = out_dir / f"{obj['id']}.jpg"
         attempts = 0
         obj_provider = provider
-        if provider in ("hunyuan", "tripo") and _is_structural(obj) and not params.get("force_ai"):
+        if provider in ("hunyuan", "tripo", "trellis") and _is_structural(obj) and not params.get("force_ai"):
             obj_provider = "procedural"
             job.say(f"{obj['label']}：结构件走精确建模，不占用 3D 生成")
         while True:
@@ -763,13 +773,16 @@ def run_step3(project, settings, params, job) -> dict:
                     use_library=not force,
                 )
             except Exception:
+                # TRELLIS.2 is not retried here: one attempt costs 5-20 min,
+                # and modelgen.generate() already falls back to a procedural
+                # mesh internally when the ComfyUI job fails.
                 if attempts >= 2 or provider not in ("hunyuan", "tripo"):
                     raise
                 log_fn(job)(f"{obj['label']} 生成失败，换种子重试（第 {attempts + 1} 次）")
                 continue
             faces = int(result.get("faces") or 0)
             verts = int(result.get("verts") or 0)
-            if obj_provider in ("hunyuan", "tripo") and (faces < 300 or verts < 80) and attempts < 2:
+            if obj_provider in ("hunyuan", "tripo", "trellis") and (faces < 300 or verts < 80) and attempts < 2:
                 # obvious dud (empty or collapsed mesh): one retry with a new seed
                 log_fn(job)(f"{obj['label']} 质量门未过（{faces} 面），换种子重试")
                 continue
@@ -1020,7 +1033,7 @@ def run_step4(project, settings, params, job) -> dict:
     # On 8 GB, alternating "make one reference (ComfyUI) -> make one mesh
     # (Hunyuan3D)" per prop reloads a model every single time and usually OOMs.
     # The image half therefore finishes first, then the whole card changes hands.
-    if provider in ("hunyuan", "tripo") and todo:
+    if provider in ("hunyuan", "tripo", "trellis") and todo:
         specs = [_part_spec(part, project.data.get("layout") or {}, cfg) for part in todo]
         job.say(f"参考图阶段：{len(specs)} 个零件（图像模型独占显存）")
         refs = modelgen.prepare_references(settings, specs, parts_dir / "refs", log=log_fn(job))
@@ -1032,6 +1045,10 @@ def run_step4(project, settings, params, job) -> dict:
             job.say("切换显存：卸载 ComfyUI，加载 Hunyuan3D")
             resources.bring(settings, "hunyuan", log_fn(job))
             modelgen.ensure_hunyuan(settings, log_fn(job))
+        elif provider == "trellis":
+            job.say("切换显存：保留 ComfyUI，加载 TRELLIS.2 权重")
+            resources.bring(settings, "comfy", log_fn(job))
+            imagegen.ensure_comfy(settings, log_fn(job), timeout=240)
         else:
             resources.bring(settings, "none", log_fn(job))
 

@@ -29,7 +29,7 @@ const STEPS = [
 const PROVIDER_SETS = {
   image: ["comfyui", "openai_image", "procedural_image"],
   llm: ["vision", "none", "ollama", "openai_chat"],
-  model3d: ["procedural", "hunyuan", "tripo"],
+  model3d: ["procedural", "trellis", "hunyuan", "tripo"],
   engine: ["unreal"],
 };
 
@@ -43,6 +43,7 @@ const PROVIDER_LABEL = {
   vision: "视觉模型（读场景图）",
   procedural: "本地程序化建模",
   hunyuan: "Hunyuan3D 本地",
+  trellis: "TRELLIS.2 本地（原生 PBR）",
   tripo: "Tripo 云端",
   unreal: "Unreal Engine",
 };
@@ -926,7 +927,7 @@ function panel3() {
   const pending = objects.filter((o) => !models.find((m) => m.id === o.id && m.status === "done"));
 
   return (
-    modelBar(3, "model3d", "可接入 Hunyuan3D 本地或 Tripo 云端") +
+    modelBar(3, "model3d", "默认 TRELLIS.2 原生 PBR；也可切 Hunyuan3D 或 Tripo 云端") +
     '<div class="card">' +
       '<div class="card-head"><h3>替换后的场景</h3><span class="sub">' + models.filter((m) => m.status === "done").length + " / " + objects.length + " 个模型已替换</span><span class=\"spacer\"></span>" +
         (preview.blend ? '<button class="btn ghost small" data-action="open-blender" data-what="models">' + icon("open") + " 在 Blender 中打开</button>" : "") +
@@ -1872,7 +1873,7 @@ function envStatusPill(entry) {
 
 function renderEnv() {
   const env = envMap();
-  const keys = [["blender", "Blender"], ["comfy", "ComfyUI"], ["ollama", "Ollama"], ["ue", "UE5"], ["hunyuan", "Hunyuan3D"], ["tripo", "Tripo"]];
+  const keys = [["blender", "Blender"], ["comfy", "ComfyUI"], ["ollama", "Ollama"], ["ue", "UE5"], ["hunyuan", "Hunyuan3D"], ["trellis", "TRELLIS.2"], ["tripo", "Tripo"]];
   const dots = keys.map(([k, label]) => {
     const e = env[k];
     const cls = e ? e.status : "off";
@@ -1976,6 +1977,11 @@ function openSettings() {
             '<div class="field"><label>模型</label><input class="input" data-provider="vision" data-key="model" value="' + esc(s.providers.vision.model) + '"></div>' +
             '<div class="field"><label>API Key</label><input class="input" type="password" data-provider="vision" data-key="api_key" value="' + esc(s.providers.vision.api_key) + '"></div>' +
             '<div class="small muted">把选中的场景图发给视觉模型，让它按画面重建体块（DeepSeek 实测可用）。</div></div>' +
+          '<div class="provider-block"><div class="pb-head"><b>3D 生成 · TRELLIS.2（推荐）</b>' + envStatusPill(env.trellis) + '</div>' +
+            '<div class="field"><label>目标面数</label><input class="input" type="number" min="1000" max="300000" data-provider="trellis" data-key="faces" value="' + esc((s.providers.trellis || {}).faces ?? 80000) + '"></div>' +
+            '<div class="field"><label>重网格分辨率</label><input class="input" type="number" min="32" max="1024" data-provider="trellis" data-key="remesh" value="' + esc((s.providers.trellis || {}).remesh ?? 256) + '"></div>' +
+            '<div class="field"><label>法线贴图</label><input class="input" type="number" min="64" max="2048" data-provider="trellis" data-key="normal_map" value="' + esc((s.providers.trellis || {}).normal_map ?? 1024) + '"></div>' +
+            '<div class="small muted">ComfyUI 0.41 原生实现：形状与 PBR 贴图由同一模型烘焙，不存在照片投影错位。5 个 int8 权重共约 9 GB，8 GB 卡实测峰值 7654 MiB，单件约 5–20 分钟（首次冷启动更久）；权重缺失或服务未启动时自动回退程序化建模。</div></div>' +
           '<div class="provider-block"><div class="pb-head"><b>3D 生成 · Hunyuan3D</b>' + envStatusPill(env.hunyuan) + '</div>' +
             '<div class="field"><label>采样步数</label><input class="input" type="number" min="1" max="20" data-provider="hunyuan" data-key="steps" value="' + esc((s.providers.hunyuan || {}).steps ?? 5) + '"></div>' +
             '<div class="field"><label>Octree 精度</label><input class="input" type="number" min="64" max="512" data-provider="hunyuan" data-key="octree" value="' + esc((s.providers.hunyuan || {}).octree ?? 128) + '"></div>' +

@@ -141,6 +141,10 @@ def plan(obj: dict, avoid=None) -> dict:
     per = DENSITY[proto]
     low, high = CAPS[proto]
     count = int(max(low, min(high, round(area / per))))
+    declared = int(obj.get("count") or 0)
+    if declared > 0:
+        count = int(max(1, min(high, declared)))
+    declared_species = str(obj.get("species") or "").strip().lower()
     pos = obj.get("pos") or [0.0, 0.0, 0.0]
     ox, oy = float(pos[0]), float(pos[1])
     items = []
@@ -162,7 +166,8 @@ def plan(obj: dict, avoid=None) -> dict:
                 # and a narrow cone on a tall trunk reads as a needle, not a tree
                 "r": round(max(0.30, height * scale * rng.uniform(0.16, 0.24)), 2),
                 "kind": "conifer" if height >= 4.0 else "shrub",
-                "species": species_for(str(obj.get("label") or ""), len(items), "tree"),
+                "species": declared_species if declared_species in TREE_SPECIES + ("shrub", "dead")
+                else species_for(str(obj.get("label") or ""), len(items), "tree"),
             })
         else:
             scale = rng.uniform(0.35, 1.0)

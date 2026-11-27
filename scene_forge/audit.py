@@ -227,6 +227,16 @@ def _geometry(project, manifest, dim, warnings, blockers):
     thin = [m for m in models if (m.get("shape") or {}).get("thin")]
     dim.add("没有薄片/浮雕模型", len(thin) <= max(1, len(models) // 10), 0.10,
             "%d 个薄片" % len(thin))
+    # details the vision pass saw in the frame must become geometry, not prose
+    seen_details = layout.get("details") or []
+    built_parts = [p for p in (project.data.get("parts") or []) if p.get("status") == "done"]
+    built_names = " ".join(str(p.get("name") or "") for p in built_parts)
+    covered = sum(1 for d in seen_details if str(d.get("label") or "")[:3] in built_names)
+    dim.add("画面细节已建成零件", (not seen_details) or covered >= max(2, len(seen_details) * 0.6),
+            0.12, f"{covered}/{len(seen_details)} 已落地")
+    if seen_details and covered < len(seen_details) * 0.5:
+        warnings.append({"code": "DETAILS_LOST",
+                         "message": "画面里识别到 %d 个细节，只有 %d 个建成零件" % (len(seen_details), covered)})
     if not faces:
         blockers.append({"code": "NO_GEOMETRY", "message": "场景没有可用几何"})
     if thin:

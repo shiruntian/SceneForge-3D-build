@@ -13,11 +13,11 @@ import random
 import re
 from typing import Any
 
-from . import components, png as pngmod
+from . import components, png as pngmod, scatter
 from .providers import llm
 
 PRIMS = {"box", "cylinder", "cone", "sphere", "arch", "wall", "blob", "plane", "rock", "foliage"}
-MATERIALS = {"stone", "moss", "wood", "metal", "plaster", "sand", "foliage", "tile"}
+MATERIALS = {"stone", "moss", "wood", "metal", "plaster", "sand", "foliage", "tile", "glass"}
 
 LAYOUT_SYSTEM = (
     "你是 3D 场景的空间结构规划师。根据场景描述给出可搭建的块面布局（massing）。"
@@ -599,6 +599,10 @@ def heuristic_layout(description: str, limit: int = 14, seed: int | None = None)
     style = components.style_for(text)
     for shell in shells:
         shell["style"] = style
+    for obj in kept:
+        if str(obj.get("prim")) == "foliage":
+            obj["species"] = scatter.primary_species(str(obj.get("label") or ""), "tree")
+            obj["count"] = max(1, int(obj.get("count") or 0))
     return {
         "style": style,
         "metrology": _clean_metrology(None),
@@ -607,6 +611,7 @@ def heuristic_layout(description: str, limit: int = 14, seed: int | None = None)
         "camera": camera,
         "ground": ground,
         "objects": kept,
+        "details": [],
         "shells": shells,
         "shell": shells[0] if len(shells) == 1 else None,
         "source": "heuristic",
@@ -618,7 +623,7 @@ PRIM_BY_LABEL = [
     (("树", "藤", "苔", "林", "草", "花", "叶", "灌木", "蘑菇"), "foliage"),
     (("石", "岩", "山", "丘", "崖", "矿"), "rock"),
     (("门", "拱", "桥", "洞"), "arch"),
-    (("柱", "桶", "灯", "管", "罐", "烛"), "cylinder"),
+    (("柱", "桶", "灯", "管", "罐", "烛", "杆"), "cylinder"),
     (("旗", "布", "路", "水面", "地", "板", "面", "网"), "plane"),
     (("箱", "桌", "椅", "屋", "房", "楼", "墙", "碑", "架", "台", "车", "船", "柜", "床"), "box"),
 ]
@@ -629,7 +634,7 @@ def _sane_prim(label: str, prim: str) -> str:
         # keep declared primitive unless the label clearly contradicts it
         for words, forced in PRIM_BY_LABEL:
             if any(w in label for w in words) and forced != prim:
-                if prim == "box" and forced == "cylinder":
+                if forced == "cylinder" and prim in ("box", "plane", "wall", "cone"):
                     return "cylinder"
         return prim
     for words, forced in PRIM_BY_LABEL:
@@ -1182,6 +1187,126 @@ def _clean_metrology(raw: Any) -> dict:
     }
 
 
+TREE_LABELS = {
+    "cedar": "雪松",
+    "fir": "冷杉",
+    "pine": "松树",
+    "broadleaf": "阔叶树",
+    "dead": "枯树",
+    "shrub": "灌木",
+}
+GENERIC_FOREST = ("林", "树丛", "树林", "植被", "forest", "woods", "grove")
+
+
+def _forest_count(obj: dict) -> int:
+    try:
+        area = float(obj["size"][0]) * float(obj["size"][1])
+    except Exception:
+        area = 0.0
+    return int(_clamp(round(area / 10.0), 2, 14))
+
+
+def _split_forests(objects: list[dict], limit: int) -> tuple[list[dict], int]:
+    """Turn a generic "forest" block into a few species-specific groves.
+
+    The planner used to return one 8x8 m "雪松林"; scatter then filled it with a
+    deterministic mix, so the scene had trees but no *kinds* of trees and the
+    user could not ask for "more birches on the left". Splitting by species is
+    cheap (native geometry) and keeps the object count close to the limit.
+    """
+    out: list[dict] = []
+    splits = 0
+    for obj in objects:
+        try:
+            is_tree = scatter.prototype_for(obj) == "tree" and scatter.is_aggregate(obj)
+        except Exception:
+            is_tree = False
+        label = str(obj.get("label") or "")
+        if not is_tree:
+            out.append(obj)
+            continue
+        area = float(obj["size"][0]) * float(obj["size"][1])
+        declared = str(obj.get("species") or "").lower()
+        generic = not declared and any(word in label for word in GENERIC_FOREST)
+        if generic and area >= 24.0 and len(out) + 1 < limit:
+            slots = min(4, max(2, int(round(area / 30.0))), max(1, limit - len(out)))
+            species = ["cedar", "fir", "pine", "broadleaf"][:slots]
+            side = math.sqrt(max(1.0, area)) / max(1.0, math.sqrt(slots))
+            cols = 2 if slots > 1 else 1
+            for index, sp in enumerate(species):
+                col, row = index % cols, index // cols
+                cx = float(obj["pos"][0]) + (col - (cols - 1) / 2.0) * side
+                cy = float(obj["pos"][1]) + (row - 0.5) * side
+                h = float(obj["size"][2]) * (0.82 + 0.06 * (index % 3))
+                item = dict(obj)
+                item.update(
+                    {
+                        "label": TREE_LABELS.get(sp, sp),
+                        "species": sp,
+                        "count": _forest_count({**obj, "size": [side, side, h]}),
+                        "pos": [round(cx, 2), round(cy, 2), round(h / 2, 2)],
+                        "size": [round(side, 2), round(side, 2), round(h, 2)],
+                        "detail": (obj.get("detail") or "") + f"；{TREE_LABELS.get(sp, sp)}，{cols}x{row + 1} 分区",
+                    }
+                )
+                out.append(item)
+                splits += 1
+            continue
+        obj["species"] = declared or scatter.primary_species(label, "tree")
+        obj["count"] = int(obj.get("count") or _forest_count(obj))
+        out.append(obj)
+    return out, splits
+
+
+def _clean_details(raw: Any, objects: list[dict], limit: int = 18) -> list[dict]:
+    """Normalise the small, easy-to-miss things the vision model saw.
+
+    They go to step 4 as parts, anchored in metres to an existing object, so a
+    sign or a chimney is actually built instead of living only in a prose field.
+    """
+    if not isinstance(raw, list):
+        return []
+    by_id = {str(o.get("id")): o for o in objects}
+    # the parametric shell already builds these; adding them again doubles the
+    # geometry and z-fights with the real opening
+    shell_dupes = ("窗", "门廊立柱", "门廊栏杆", "屋檐雨棚", "屋顶", "楼板", "瓦垄")
+    out: list[dict] = []
+    for item in raw[:limit]:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()[:36]
+        if not label or any(word in label for word in shell_dupes):
+            continue
+        anchor = ""
+        anchors = item.get("anchors") if isinstance(item.get("anchors"), list) else []
+        for cand in anchors:
+            if str(cand) in by_id:
+                anchor = str(cand)
+                break
+        if not anchor:
+            needle = label[:2]
+            anchor = next((str(o["id"]) for o in objects if needle and needle in str(o.get("label") or "")), "")
+        prim = str(item.get("prim") or "box").lower()
+        if prim not in PRIMS:
+            prim = "box"
+        material = str(item.get("material") or "wood").lower()
+        if material not in MATERIALS and material != "glass":
+            material = "wood"
+        out.append(
+            {
+                "id": f"d{len(out) + 1:02d}",
+                "label": label,
+                "prim": prim,
+                "size": _vec3(item.get("size"), [0.5, 0.5, 0.6], 0.03, 6.0),
+                "offset": _vec3(item.get("offset"), [0, 0, 0], -30, 30),
+                "material": material,
+                "anchor": anchor,
+                "evidence": str(item.get("evidence") or "")[:80],
+            }
+        )
+    return out
+
+
 def _normalize_layout(raw: dict, description: str, limit: int) -> dict:
     fallback = heuristic_layout(description, limit)
     if not isinstance(raw, dict):
@@ -1213,6 +1338,8 @@ def _normalize_layout(raw: dict, description: str, limit: int) -> dict:
                 "rot": _vec3(obj.get("rot"), [0, 0, 0], -180, 180),
                 "material": material,
                 "detail": str(obj.get("detail") or "")[:120],
+                "species": str(obj.get("species") or "").lower()[:16],
+                "count": int(_num(obj.get("count"), 0)),
                 "white_block": bool(obj.get("white_block", True)),
             }
         )
@@ -1235,6 +1362,7 @@ def _normalize_layout(raw: dict, description: str, limit: int) -> dict:
     _stack_objects(objects)
     _align_floors(objects)
     _reconcile_structure(objects)
+    objects, forest_splits = _split_forests(objects, limit + 4)
     # parts added by the assembly pass need ids like everyone else
     for i, obj in enumerate(objects):
         obj["id"] = f"o{i + 1:02d}"
@@ -1242,6 +1370,7 @@ def _normalize_layout(raw: dict, description: str, limit: int) -> dict:
         obj.setdefault("material", "wood")
         obj.setdefault("rot", [0, 0, 0])
         obj.setdefault("prim", "box")
+    details = _clean_details(raw.get("details"), objects)
     shells = _extract_shells(objects)
     style = str(raw.get("style") or "").strip().lower()
     if style not in components.STYLES:
@@ -1263,6 +1392,8 @@ def _normalize_layout(raw: dict, description: str, limit: int) -> dict:
             "material": str(ground_raw.get("material") or "moss") if str(ground_raw.get("material")) in MATERIALS else "moss",
         },
         "objects": objects,
+        "details": details,
+        "forest_splits": forest_splits,
         "source": "llm",
         "note": "",
     }
@@ -1353,6 +1484,8 @@ def _normalize_parts(raw: dict, layout: dict, description: str, limit: int) -> d
                 "placement": str(p.get("placement") or "")[:160],
                 "anchor": anchor,
                 "offset": _vec3(p.get("offset"), [0, 0, 0], -20, 20),
+                "evidence": str(p.get("evidence") or "")[:80],
+                "detail_id": str(p.get("detail_id") or "")[:12],
             }
         )
     if not parts:
@@ -1384,6 +1517,26 @@ def plan_parts(settings: dict, step_cfg: dict, description: str, layout: dict, l
     except Exception as exc:  # noqa: BLE001
         log(f"大模型零件规划失败（{str(exc)[:140]}），改用启发式")
         return heuristic_parts(description, layout, limit)
+
+
+def merge_parts(primary: list[dict], secondary: list[dict], limit: int) -> dict:
+    """Image-grounded details first, generic filler second, de-duplicated by name."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for part in list(primary or []) + list(secondary or []):
+        name = str(part.get("name") or "").strip()
+        key = name[:6]
+        if not name or key in seen:
+            continue
+        if any(name[:3] == other[:3] for other in seen):
+            continue
+        seen.add(key)
+        out.append(part)
+        if len(out) >= limit:
+            break
+    for i, part in enumerate(out):
+        part["id"] = f"p{i + 1:02d}"
+    return {"parts": out, "source": "vision+llm" if primary else "llm"}
 
 
 def resolve_placement(layout: dict, parts: list[dict]) -> dict[str, dict]:
@@ -1507,10 +1660,18 @@ VISION_RULES = """看图重建体块布局。只输出 JSON，不要任何解释
 相机：眼睛高度 1.6-3 米，看向画面视觉中心，fov 40-60。
 
 只重建从外部一眼能看到的体量：主体建筑、塔楼、城墙、台阶、栏杆、石柱、电线杆、旗杆、
-地面/水面/山体、成片的树，以及显眼的独立物件（巨石、雕像底座、大木箱、井）。
+地面/水面/山体、树木，以及显眼的独立物件（巨石、雕像底座、大木箱、井）。
 不要列室内家具（沙发、床、衣柜、餐桌、吊灯、地毯、书架等）——室内部分由后续步骤处理。
 一眼能看出形状的，用最贴近的 prim：柱状用 cylinder、树用 cone 或 foliage、拱门用 arch、
 台阶用 stairs、栏杆用 rail、杆状物用 pole，不要一律用 box。
+
+植被必须拆到"树种"这一层，绝对不要把整片林子写成一条：
+- 画面里能分辨出几种树，就列几条，label 用具体树种（雪松/冷杉/松树/白桦/枯树/灌木），
+  并在 species 里填 cedar|fir|pine|broadleaf|dead|shrub，count 填这一丛的棵数（1-12）。
+- 同一片林最多拆成 4 条，按前景/中景/远景和左右分开；每条给独立的 size 和 pos，
+  不要四条完全重叠在同一个中心。
+- 只有一种树、且画面里确实是一整片同质林子时，才允许一条，但仍要写 species 和 count。
+- 树干/枯枝/倒木是独立物件，不要混进"树林"这条里。
 
 地形要单独成对象、不要用 box 糊：
 - 悬崖/断崖/台地/高台 → prim=plateau，size=[宽, 深, 崖高]，建筑摆在它上面时会自动抬升
@@ -1550,9 +1711,29 @@ VISION_SCHEMA = """{
      "prim": "box|cylinder|cone|sphere|arch|wall|rock|foliage|plane",
      "pos": [x, y, z], "size": [宽, 深, 高], "rot": [0, 0, 偏航角],
      "material": "stone|moss|wood|metal|plaster|sand|foliage|tile",
+     "species": "仅植被：cedar|fir|pine|broadleaf|dead|shrub",
+     "count": "仅植被：这一丛的棵数，1-12",
      "detail": "图里看到的一个特征", "white_block": true}
   ]
-}"""
+}
+小细节（招牌/烟囱/花箱/自行车…）不在这一遍列，后续会单独看图补；这一遍只保证体块和树种正确。"""
+
+
+DETAIL_RULES = """只输出一个 JSON 对象，不要分析、不要逐条推理、不要英文思考；第一个字符必须是 {，最后一个字符必须是 }。
+你在看一张已经定稿的场景图，任务是找出"如果缺了就不像这张图"的小东西。
+大体块（楼、墙、屋顶、路面、山体、树林）已经建好了，不要再列它们。
+只列能从画面里指出位置、尺寸在 0.05-3 米之间的细节，例如：
+- 建筑附属：烟囱、雨棚、招牌、壁灯、落水管、窗台花箱、空调外机、天线、晾衣绳、门牌、百叶
+- 街具：路灯、长椅、垃圾桶、邮筒、自行车、木箱、木桶、柴堆、花盆、踏步石、水洼、车辙
+- 植被：画面里独立的一棵树/一丛灌木/一束枯枝/一片草（不是整片林）
+- 破损：缺角的瓦、翘起的木板、墙上的裂缝、倒下的栅栏、堆在墙根的雪
+
+坐标：米，Z 向上。offset 是相对 anchor 对象中心的偏移；anchor 必须是布局里已有的 id。
+尺寸按画面比例估：门高 2.05 米、窗台高 0.9 米、路灯 4 米、自行车 1.7 米长、木箱 0.6 米。
+只输出 JSON：{"parts": [{"label","anchors":["o02"],"offset":[dx,dy,dz],"size":[宽,厚,高],
+"prim":"box|cylinder|cone|sphere|plane","material":"wood|metal|stone|plaster|glass|foliage",
+"evidence":"画面里的位置，10 字内"}]}
+数量 6-18 个。宁可少列，也不要列画面里看不见的东西。"""
 
 
 def project_objects(layout: dict, width: int, height: int, pad: float = 0.06) -> dict:
@@ -1678,12 +1859,101 @@ def refine_layout(settings: dict, step_cfg: dict, map_path: str, layout: dict, d
         if not isinstance(raw, dict) or not raw.get("objects"):
             return None
         fixed = _normalize_layout(raw, description, limit)
+        # the self-check only rewrites massing; the detail ledger is evidence
+        # from the frame and must survive the round trip
+        if not fixed.get("details") and layout.get("details"):
+            fixed["details"] = layout["details"]
         before_n = len(layout.get("objects") or [])
         after_n = len(fixed.get("objects") or [])
         log(f"布局自检完成：{before_n} → {after_n} 个对象")
         return fixed
     except Exception as exc:  # noqa: BLE001
         log(f"布局自检失败：{str(exc)[:120]}")
+        return None
+
+
+def vision_parts(settings: dict, step_cfg: dict, image_path: str, description: str, layout: dict,
+                 limit: int = 18, log=lambda m: None) -> dict | None:
+    """Ask the vision model for the small details that massing always loses."""
+    import base64
+    import requests
+
+    cfg = settings["providers"].get("vision") or {}
+    base = (cfg.get("base_url") or "").rstrip("/")
+    key = cfg.get("api_key") or ""
+    model = step_cfg.get("model") or cfg.get("model") or "deepseek-flash"
+    if not base or not key or not image_path or not os.path.isfile(image_path):
+        return None
+    objects = layout.get("objects") or []
+    listing = "\n".join(
+        f'- {o.get("id")} {o.get("label")} ({o.get("category")}) at {o.get("pos")} size {o.get("size")}'
+        for o in objects
+    )
+    with open(image_path, "rb") as fh:
+        b64 = base64.b64encode(fh.read()).decode()
+    text = (
+        f"场景描述：{description}\n对象数量上限：{limit}\n\n"
+        f"已有布局对象：\n{listing}\n\n{DETAIL_RULES}"
+    )
+    try:
+        log("视觉模型正在找画面细节…")
+        resp = requests.post(
+            base + "/chat/completions",
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": text},
+                    {"type": "text", "text": "图 1：用户选定的场景图（细节以它为准）"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                    {"type": "text", "text": "现在直接输出 JSON（不要分析过程）：{\"parts\": [...]}"},
+                ]}],
+                "max_tokens": 3000,
+                "temperature": 0.2,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=240,
+        )
+        if resp.status_code >= 400:
+            log(f"细节接口返回 {resp.status_code}")
+            return None
+        msg = ((resp.json().get("choices") or [{}])[0].get("message") or {})
+        text = msg.get("content") or msg.get("reasoning_content") or ""
+        try:
+            raw = llm.parse_json(text)
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            blocks = [b for b in _json_blocks(text) if b.get("parts")]
+            blocks.sort(key=lambda b: len(b.get("parts") or []), reverse=True)
+            raw = blocks[0] if blocks else None
+        if not isinstance(raw, dict):
+            return None
+        cleaned = _clean_details(raw.get("parts"), objects, limit)
+        if not cleaned:
+            return None
+        parts = []
+        for i, item in enumerate(cleaned):
+            parts.append(
+                {
+                    "id": f"p{i + 1:02d}",
+                    "name": item["label"],
+                    "category": "prop",
+                    "prim": item["prim"],
+                    "size": item["size"],
+                    "material": item["material"],
+                    "prompt": f"{item['label']}，{item['material']} 材质，和画面里的造型一致",
+                    "placement": item.get("evidence") or "按参考图位置摆放",
+                    "anchor": item["anchor"],
+                    "offset": item["offset"],
+                    "evidence": item.get("evidence") or "",
+                    "detail_id": item["id"],
+                }
+            )
+        log(f"视觉细节：{len(parts)} 个（{', '.join(p['name'] for p in parts[:5])}…）")
+        return {"parts": parts, "source": "vision"}
+    except Exception as exc:  # noqa: BLE001
+        log(f"视觉细节提取失败：{str(exc)[:120]}")
         return None
 
 

@@ -2079,6 +2079,9 @@ def prepare_meshes(strength=1.0, log=print):
             mats = " ".join(str(s.material.name).lower() for s in obj.material_slots if s.material)
             if "terrain" in mats:
                 apply_terrain_shading(obj, strength)
+            elif _has_image_texture(obj):
+                # a painted asset already has albedo; extra COLOR_0 would tint it
+                continue
             elif not any(k in mats for k in ("glass", "water", "shadow", "lamp_glow")):
                 apply_aging(obj, strength, bvh=bvh)
                 aged += 1
@@ -2155,16 +2158,20 @@ def project_front_uv(obj, image_path, name="ref"):
         for li in poly.loop_indices:
             co = pts[mesh.loops[li].vertex_index]
             layer[li].uv = ((co.x - minx) / sx, (co.z - minz) / sz)
-    material = make_material("plaster", None, name_prefix="SF_ref")
+    material = bpy.data.materials.new(name="SF_%s_proj" % name)
+    material.use_nodes = True
     nodes = material.node_tree.nodes
     links = material.node_tree.links
-    bsdf = nodes.get("Principled BSDF")
+    nodes.clear()
+    out = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
     tex = nodes.new("ShaderNodeTexImage")
     tex.image = image
     tex.interpolation = "Smart"
-    if bsdf:
-        links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-        bsdf.inputs["Roughness"].default_value = 0.72
+    tex.extension = "EXTEND"
+    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value = 0.72
     obj.data.materials.clear()
     obj.data.materials.append(material)
     obj["sf_ref_projected"] = 1
@@ -2431,6 +2438,98 @@ def export_fbx(path, selection=None):
 
 
 # ------------------------------------------------------------ single mesh
+def _has_image_texture(obj):
+    try:
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes:
+                continue
+            for node in mat.node_tree.nodes:
+                if node.bl_idname == "ShaderNodeTexImage" and getattr(node, "image", None):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _decimate_to(obj, target):
+    """Bring image-to-3D meshes back to the requested budget.
+
+    Hunyuan3D happily returns 80k triangles for a crate; without this the
+    integrated scene doubles its face count and every later edit gets slower.
+    Collapse keeps UVs, so a painted mesh survives the reduction.
+    """
+    try:
+        faces = len(obj.data.polygons)
+        target = max(400, int(target or 0))
+        if faces <= target * 1.6:
+            return obj
+        ratio = max(0.05, min(1.0, target / float(faces)))
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        mod = obj.modifiers.new(name="SF_decimate", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = ratio
+        mod.use_collapse_triangulate = True
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        print("decimate:", obj.name, faces, "->", len(obj.data.polygons))
+    except Exception as exc:  # noqa: BLE001
+        print("decimate failed:", exc)
+    return obj
+
+
+def _shade_smooth(obj):
+    try:
+        for poly in obj.data.polygons:
+            poly.use_smooth = True
+        if hasattr(bpy.ops.object, "shade_smooth_by_angle"):
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.shade_smooth_by_angle(angle=math.radians(38.0))
+    except Exception:
+        pass
+    return obj
+
+
+def _tinted_material(kind, texture_dir, tint):
+    """A per-asset copy of a PBR material, multiplied toward the reference tone."""
+    base = make_material(kind or "stone", texture_dir)
+    if not tint or base is None:
+        return base
+    try:
+        mat = base.copy()
+        mat.name = (base.name or "SF_mat") + "_ref"
+        nodes, links = mat.node_tree.nodes, mat.node_tree.links
+        bsdf = nodes.get("Principled BSDF")
+        if bsdf is None:
+            return mat
+        socket = bsdf.inputs["Base Color"]
+        src = socket.links[0].from_socket if socket.links else None
+        mix = nodes.new("ShaderNodeMixRGB")
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Fac"].default_value = 0.55
+        mix.inputs["Color2"].default_value = (tint[0], tint[1], tint[2], 1.0)
+        if src is not None:
+            links.new(src, mix.inputs["Color1"])
+        else:
+            col = socket.default_value
+            mix.inputs["Color1"].default_value = (col[0], col[1], col[2], 1.0)
+        links.new(mix.outputs["Color"], socket)
+        return mat
+    except Exception as exc:  # noqa: BLE001
+        print("tint material failed:", exc)
+        return base
+
+
+def _apply_reference_material(obj, spec, texture_dir):
+    tint = spec.get("ref_tint")
+    mat = _tinted_material(str(spec.get("material") or "stone"), texture_dir, tint)
+    if mat is not None:
+        obj.data.materials.clear()
+        obj.data.materials.append(mat)
+    return obj
+
+
 def build_single_mesh(spec, texture_dir=None, raw_path=None, use_texture=True):
     """Produce one object for a spec, from an imported mesh or procedurally."""
     spec = spec or {}
@@ -2441,19 +2540,30 @@ def build_single_mesh(spec, texture_dir=None, raw_path=None, use_texture=True):
         if not _is_closed(obj):
             solidify_voxel(obj, max(4000, int(spec.get("faces") or 12000)))
         keep_largest_component(obj)
+        _decimate_to(obj, int(spec.get("faces") or 12000))
+        _shade_smooth(obj)
         normalise_to_size(obj, size)
         ref = str(spec.get("ref_image") or "")
-        if use_texture and ref and os.path.isfile(ref):
+        textured = _has_image_texture(obj)
+        mode = str(spec.get("texture_mode") or ("native" if textured else "material")).lower()
+        if textured or not use_texture:
+            # the generator painted it (Hunyuan PBR) or the caller asked for a
+            # plain material: keep it, never overwrite with a photo projection
+            if not obj.data.materials:
+                _apply_reference_material(obj, spec, texture_dir)
+        elif mode == "project" and ref and os.path.isfile(ref):
             project_front_uv(obj, ref, oid)
-        elif not obj.data.materials:
-            obj.data.materials.append(make_material(str(spec.get("material") or "stone"), texture_dir))
+        else:
+            _apply_reference_material(obj, spec, texture_dir)
         return obj, "imported"
     obj = primitive(oid, str(spec.get("prim") or "box"), size,
                     png_seed(oid + str(spec.get("name") or "")) % 997)
     if obj is None:
         raise RuntimeError("procedural build failed: " + oid)
     obj.name = "SF_" + oid
-    if not obj.data.materials:
+    if spec.get("ref_tint"):
+        _apply_reference_material(obj, spec, texture_dir)
+    elif not obj.data.materials:
         obj.data.materials.append(make_material(str(spec.get("material") or "stone"), texture_dir))
     if not obj.data.uv_layers:
         _metric_uv_from_faces(obj.data)
@@ -2467,7 +2577,10 @@ def mode_single(args):
     reset_scene()
     obj, source = build_single_mesh(spec, texture_dir, args.get("raw"),
                                     use_texture=not bool(args.get("no_texture")))
-    apply_aging(obj, 0.85)
+    # painted meshes already carry their colour; a COLOR_0 attribute would be
+    # multiplied into base colour again by most glTF viewers
+    if not _has_image_texture(obj):
+        apply_aging(obj, 0.85)
     oid = str(spec.get("id") or "obj")
     obj["sf_id"] = oid
     obj["sf_label"] = spec.get("name") or spec.get("label") or oid

@@ -145,7 +145,8 @@ def ensure_hunyuan(settings: dict, log=lambda m: None) -> bool:
         log("Hunyuan3D 未启动，正在自动拉起（加载权重约 40-90 秒）…")
         subprocess.Popen(
             [str(python), "-s", str(script), "--host", "127.0.0.1", "--port", "8081",
-             "--model_path", "tencent/Hunyuan3D-2.1", "--subfolder", "hunyuan3d-dit-v2-1"],
+             "--model_path", "tencent/Hunyuan3D-2.1", "--subfolder", "hunyuan3d-dit-v2-1",
+             "--low_vram_mode"],
             cwd=str(base / "Hunyuan3D-2.1"),
             env=child_env,
             stdout=subprocess.DEVNULL,
@@ -337,6 +338,102 @@ def crop_reference(image_path: str, box, out_path: Path, size: int = 768) -> dic
         raise RuntimeError(f"裁剪参考图失败：{str(exc)[:120]}")
 
 
+def _glb_has_texture(path: Path) -> bool:
+    """True when the returned GLB carries an image texture, not just a colour."""
+    try:
+        data = Path(path).read_bytes()
+        if data[:4] != b"glTF":
+            return False
+        import struct
+
+        offset = 12
+        total = struct.unpack("<I", data[8:12])[0]
+        while offset < total:
+            length, kind = struct.unpack("<II", data[offset:offset + 8])
+            offset += 8
+            if kind == 0x4E4F534A:
+                doc = json.loads(data[offset:offset + length])
+                if doc.get("images"):
+                    return True
+                for mat in doc.get("materials") or []:
+                    pbr = mat.get("pbrMetallicRoughness") or {}
+                    if pbr.get("baseColorTexture"):
+                        return True
+                return False
+            offset += length
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _reference_tint(path: str) -> list[float] | None:
+    """Average colour of the subject, used when a generated mesh has no texture.
+
+    A flat grey crate next to a photographed wooden crate is worse than a crate
+    tinted to the reference's own wood tone; the tint keeps identity without
+    smearing a three-quarter photo across every face.
+    """
+    try:
+        from PIL import Image
+
+        img = Image.open(path).convert("RGBA")
+        img.thumbnail((96, 96))
+        acc = [0.0, 0.0, 0.0]
+        count = 0
+        for r, g, b, a in img.getdata():
+            if a < 40:
+                continue
+            if r > 245 and g > 245 and b > 245:
+                continue
+            acc[0] += r
+            acc[1] += g
+            acc[2] += b
+            count += 1
+        if count < 20:
+            return None
+        return [round((acc[i] / count) / 255.0, 3) for i in range(3)]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def hunyuan_paint_capability(settings: dict) -> tuple[bool, str]:
+    """Can the local Hunyuan3D PBR paint stage actually run on this machine?
+
+    Measured 2026-11-27 (RTX 4060 Laptop / 8 GB): a textured request took 651 s
+    and the worker then fell back to a bare mesh -- the paint pipeline could not
+    be built. That stage needs three extra model sets (hunyuan3d-paintpbr-v2-1,
+    facebook/dinov2-giant, SD-2.1) and ~21 GB VRAM, while shape generation alone
+    had already taken 7.8 of the 8 GB. The HF repo revision lookup also fails
+    behind this network (proxy 502 on huggingface.co). Asking again just burns
+    eleven minutes, so check first and degrade deterministically.
+    """
+    env = settings.get("env") or {}
+    root = str(env.get("hunyuan_dir") or "").strip()
+    if not root:
+        return False, "未配置 Hunyuan3D 便携版目录"
+    hub = Path(root) / "HuggingFaceHub" / "models--tencent--Hunyuan3D-2.1"
+    weight_bytes = 0
+    incomplete = 0
+    if hub.is_dir():
+        for path in hub.rglob("*"):
+            if not path.is_file():
+                continue
+            name = path.name.lower()
+            if name.endswith(".incomplete"):
+                incomplete += 1
+            elif ("paintpbr" in str(path).lower()
+                  and name.endswith((".safetensors", ".bin", ".ckpt", ".pth"))):
+                weight_bytes += path.stat().st_size
+    if weight_bytes < 200 * 1024 * 1024:
+        return False, (f"paint 权重未下载完（本地 {weight_bytes / 1048576:.0f} MB，"
+                       f"{incomplete} 个 .incomplete 残片）；另需 dinov2-giant / SD-2.1 权重")
+    v = resources.vram()
+    if v and v["total_mib"] < 16000:
+        return False, (f"显存 {v['total_mib'] // 1024} GB，paint 阶段约需 21 GB "
+                       "（shape 阶段已占用 7.8 GB）")
+    return True, ""
+
+
 def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, log,
                       overrides: dict | None = None) -> dict:
     env = settings.get("env") or {}
@@ -345,11 +442,25 @@ def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
     cfg = {**(settings["providers"].get("hunyuan") or {}),
            **{k: v for k, v in (overrides or {}).items() if v not in (None, "")}}
     url = (env.get("hunyuan_url") or "http://127.0.0.1:8081").rstrip("/")
+    # Texturing is opt-in. On an 8 GB card it is known to be impossible, so a
+    # capability check runs before the request: skip the 11-minute no-op and
+    # fall back to reference-tinted PBR instead of smearing a photo over a mesh.
+    requested_texture = bool(cfg.get("texture"))
+    want_texture = requested_texture
+    paint_reason = ""
+    if want_texture:
+        capable, paint_reason = hunyuan_paint_capability(settings)
+        if not capable:
+            want_texture = False
+            log("已跳过 Hunyuan3D PBR 纹理：" + paint_reason
+                + "；改用参考色 + 程序化 PBR 材质（避免约 11 分钟空等）")
+        else:
+            paint_reason = ""
     with open(ref_path, "rb") as fh:
         payload = {
             "image": base64.b64encode(fh.read()).decode(),
             "remove_background": True,
-            "texture": bool(cfg.get("texture") or False),
+            "texture": want_texture,
             "face_count": int(spec.get("faces") or cfg.get("faces") or 30000),
             "seed": int(pngmod.seed_of(spec.get("id"), "hy") % (2**31 - 1)),
             "num_inference_steps": int(cfg.get("steps") or 6),
@@ -358,8 +469,9 @@ def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
             "num_chunks": int(cfg.get("chunks") or 8000),
         }
 
-    log(f"Hunyuan3D 生成中（{payload['num_inference_steps']} 步 / octree {payload['octree_resolution']}）…")
-    r = requests.post(url + "/generate", json=payload, timeout=1200)
+    log(f"Hunyuan3D 生成中（{payload['num_inference_steps']} 步 / octree {payload['octree_resolution']}"
+        f"{' / 纹理' if want_texture else ''}）…")
+    r = requests.post(url + "/generate", json=payload, timeout=1800 if want_texture else 1200)
     if r.status_code >= 400:
         raise RuntimeError(f"Hunyuan3D 返回 {r.status_code}: {r.text[:200]}")
     data = r.content
@@ -367,7 +479,12 @@ def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
         raise RuntimeError("Hunyuan3D 返回的不是 glb：" + data[:120].decode("utf-8", "ignore"))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(data)
-    return {"ok": True, "path": str(out_path), "provider": "hunyuan"}
+    textured = _glb_has_texture(out_path)
+    if want_texture and not textured:
+        log("Hunyuan3D 仍未生成纹理（服务回退到裸网格），改用参考色 + PBR 材质")
+    return {"ok": True, "path": str(out_path), "provider": "hunyuan",
+            "textured": textured, "texture_requested": requested_texture,
+            "texture_blocked": paint_reason}
 
 
 def _tripo_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, log) -> dict:
@@ -410,7 +527,8 @@ def _tripo_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, l
             dl.raise_for_status()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(dl.content)
-            return {"ok": True, "path": str(out_path), "provider": "tripo", "task": tid}
+            return {"ok": True, "path": str(out_path), "provider": "tripo", "task": tid,
+                    "textured": _glb_has_texture(out_path)}
         if status in ("failed", "cancelled", "banned", "expired"):
             raise LLMError("Tripo 任务失败：" + json.dumps(data)[:200])
         log(f"Tripo 生成中… {data.get('progress', 0)}%")
@@ -478,7 +596,9 @@ def generate(
         fingerprint = library.fingerprint(
             kind,
             spec,
-            {"provider": used, "faces": int(faces), "texture": bool(use_texture), **(overrides or {})},
+            {"provider": used, "faces": int(faces), "texture": bool(use_texture),
+             "texture_mode": str((settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto"),
+             **(overrides or {})},
         )
         adopted = library.adopt(settings, kind, fingerprint, out_dir / f"{oid}.glb", preview_path)
         if adopted:
@@ -497,6 +617,7 @@ def generate(
             }
 
     raw_mesh = ""
+    textured = False
     if used in ("hunyuan", "tripo"):
         ref_dir = out_dir.parent / "refs"
         ref_dir.mkdir(parents=True, exist_ok=True)
@@ -514,6 +635,12 @@ def generate(
                 else:
                     res = _tripo_generate(settings, ref["path"], spec, raw_dir / f"{oid}_raw.glb", log)
                 raw_mesh = res["path"]
+                textured = bool(res.get("textured"))
+                if res.get("texture_blocked"):
+                    notes.append("本机不满足 PBR 纹理条件（" + str(res["texture_blocked"])[:72]
+                                 + "），已跳过纹理阶段并用参考色补色")
+                elif res.get("texture_requested") and not textured:
+                    notes.append("3D 服务返回了无纹理网格，已用参考色 + PBR 材质补色（没有做正面投影）")
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"{PROVIDER_LABELS.get(used, used)} 生成失败（{str(exc)[:110]}），已回退本地程序化建模")
                 used = "procedural"
@@ -531,6 +658,19 @@ def generate(
         spec_path = out_dir / f"{oid}_spec.json"
         if ref.get("path"):
             spec = {**spec, "ref_image": ref["path"]}
+        mode = str((settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto").lower()
+        if not use_texture:
+            mode = "material"
+        elif textured:
+            mode = "native"
+        elif mode in ("auto", "paint"):
+            # painting failed or was not attempted: a clean tinted PBR surface
+            # beats a front-projected three-quarter photo on every side
+            mode = "material"
+        tint = _reference_tint(ref.get("path") or "") if (not textured and use_texture) else None
+        spec = {**spec, "textured": textured, "texture_mode": mode}
+        if tint:
+            spec["ref_tint"] = tint
         spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
         try:
             result = blender_mod.run(

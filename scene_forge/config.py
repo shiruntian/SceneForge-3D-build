@@ -145,6 +145,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "guidance": 5.0,
             "faces": 30000,
             "texture": False,
+            "texture_mode": "material",
             "enable_tex": True,
         },
         "tripo": {
@@ -305,10 +306,33 @@ def probe_ollama(settings: dict) -> dict:
         return {"status": "warn", "detail": "接口未响应，请确认 Ollama 正在运行"}
 
 
+def _paint_weights_ready(root: str) -> bool:
+    """Cheap filesystem check. config must not import providers (import cycle)."""
+    hub = Path(root) / "HuggingFaceHub" / "models--tencent--Hunyuan3D-2.1"
+    if not hub.is_dir():
+        return False
+    total = 0
+    for path in hub.rglob("*"):
+        if (path.is_file() and "paintpbr" in str(path).lower()
+                and path.suffix.lower() in (".safetensors", ".bin", ".ckpt", ".pth")):
+            total += path.stat().st_size
+    return total >= 200 * 1024 * 1024
+
+
 def probe_hunyuan(settings: dict) -> dict:
     env = settings["env"]
     url = _nz(env.get("hunyuan_url"))
     info: dict[str, Any] = {"url": url}
+    d = _nz(env.get("hunyuan_dir"))
+    if d and Path(d).is_dir():
+        if _paint_weights_ready(d):
+            info["texture"] = "weights-ok"
+            info["hint"] = "便携版目录存在；paint 权重齐全，但纹理阶段仍需 ~21 GB 显存"
+        else:
+            info["texture"] = "unavailable"
+            info["hint"] = ("便携版目录存在；实测 PBR 纹理不可用（paint 权重未下载完、"
+                            "8 GB 显存不足、纹理依赖 huggingface.co 被网络拦截）。"
+                            "保持「同时生成 PBR 纹理」关闭即可，模型会用参考色 + 程序化 PBR 补色")
     if url:
         try:
             r = requests.get(url.rstrip("/") + "/", timeout=3)
@@ -321,9 +345,6 @@ def probe_hunyuan(settings: dict) -> dict:
     else:
         info["status"] = "off"
         info["detail"] = "未配置 Hunyuan3D 地址"
-    d = _nz(env.get("hunyuan_dir"))
-    if d and Path(d).is_dir():
-        info["hint"] = "便携版目录存在；运行 WinScripts-Legacy\\zh-cn\\6-启动_API服务模式_带纹理功能.bat 后可用"
     return info
 
 

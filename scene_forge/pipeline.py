@@ -453,6 +453,10 @@ def run_step2(project, settings, params, job) -> dict:
                 st["summary"] = "布局已更新，需重跑"
     project.save()
     job.advance(f"布局完成：{len(layout['objects'])} 个对象（{layout.get('source')}）")
+    if layout.get("details"):
+        job.say(f"记录到 {len(layout['details'])} 个画面细节，将在第 4 步建成零件")
+    if layout.get("forest_splits"):
+        job.say(f"把 {layout['forest_splits']} 片笼统的树林拆成了按树种的独立树丛")
 
     plan_path = project.dir("models/blockout") / "layout.json"
     plan_path.write_text(json.dumps(layout, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -933,6 +937,23 @@ def plan_step4(project, settings, params, job) -> dict:
         settings, cfg, project.data.get("description", ""), layout, limit,
         (cfg.get("extra_prompt") or ""), log=log_fn(job),
     )
+    # Prose "detail" fields never became geometry. Ask the vision model to point
+    # at the actual small things in the chosen frame and put those parts first;
+    # generic filler only fills what is left of the budget.
+    selected = project.data.get("selected_image") or {}
+    hero = project.abs(selected.get("file") or "")
+    if hero and Path(hero).is_file():
+        try:
+            vision_cfg = settings.get("steps", {}).get("2") or cfg
+            grounded = planner.vision_parts(
+                settings, vision_cfg, str(hero), project.data.get("description", ""),
+                layout, min(18, limit), log=log_fn(job),
+            )
+            if grounded and grounded.get("parts"):
+                plan = planner.merge_parts(grounded["parts"], plan.get("parts") or [], limit)
+                job.say(f"画面细节已并入零件清单：{len(grounded['parts'])} 个")
+        except Exception as exc:  # noqa: BLE001
+            job.say(f"细节提取跳过：{str(exc)[:100]}")
     parts = []
     for p in plan.get("parts") or []:
         parts.append(

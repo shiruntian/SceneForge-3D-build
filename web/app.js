@@ -1979,8 +1979,8 @@ function openSettings() {
           '<div class="provider-block"><div class="pb-head"><b>3D 生成 · Hunyuan3D</b>' + envStatusPill(env.hunyuan) + '</div>' +
             '<div class="field"><label>采样步数</label><input class="input" type="number" min="1" max="20" data-provider="hunyuan" data-key="steps" value="' + esc((s.providers.hunyuan || {}).steps ?? 5) + '"></div>' +
             '<div class="field"><label>Octree 精度</label><input class="input" type="number" min="64" max="512" data-provider="hunyuan" data-key="octree" value="' + esc((s.providers.hunyuan || {}).octree ?? 128) + '"></div>' +
-            '<div class="field"><label><input type="checkbox" data-provider="hunyuan" data-key="texture" ' + ((s.providers.hunyuan || {}).texture ? 'checked' : '') + '> 同时生成纹理（本机未装 triton，暂不可用）</label></div>' +
-            '<div class="small muted">5 步 / 128 ≈ 5 分钟一张；6 步 / 160 ≈ 11 分钟。生成前应用会让 ComfyUI 释放显存。</div></div>' +
+            '<div class="field"><label><input type="checkbox" data-provider="hunyuan" data-key="texture" ' + ((s.providers.hunyuan || {}).texture ? 'checked' : '') + '> 同时生成 PBR 纹理（本机实测不可用，已默认关闭）</label></div>' +
+            '<div class="small muted">实测：纹理阶段还需 ~3 GB 权重与 ~21 GB 显存，8 GB 卡会退回裸网格并空等约 11 分钟；现在会预检后自动跳过，改用参考色 + 程序化 PBR 补色。模型自带贴图会原样保留，不再把参考照片正面投影到几何上。</div></div>' +
           '<div class="provider-block"><div class="pb-head"><b>Tripo 云端 3D</b>' + envStatusPill(env.tripo) + '</div>' +
             '<div class="field"><label>API Key</label><input class="input" type="password" data-env-field="tripo_key" value="' + esc(s.env.tripo_key) + '"></div>' +
             '<div class="field"><label>Base URL</label><input class="input" data-provider="tripo" data-key="base_url" value="' + esc(s.providers.tripo.base_url) + '"></div>' +

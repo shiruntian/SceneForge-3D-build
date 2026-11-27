@@ -467,6 +467,98 @@ def test_auto_sequence() -> None:
             auto.audit_mod.run = original_audit
 
 
+def test_planner_granularity() -> None:
+    raw = {
+        "objects": [
+            {"label": "主楼", "category": "architecture", "prim": "box",
+             "pos": [0, 10, 3], "size": [8, 6, 6], "material": "wood"},
+            {"label": "树林", "category": "foliage", "prim": "foliage",
+             "pos": [6, 8, 5], "size": [9, 9, 10], "material": "foliage"},
+            {"label": "路面", "category": "terrain", "prim": "plane",
+             "pos": [0, 5, 0.05], "size": [20, 20, 0.1], "material": "tile"},
+        ],
+        "details": [
+            {"label": "木招牌", "anchors": ["o01"], "offset": [2, 1.2, 2.1],
+             "size": [0.8, 0.12, 0.5], "prim": "box", "material": "wood"},
+            {"label": "烟囱", "anchors": ["o01"], "offset": [-2, 0, 7],
+             "size": [0.6, 0.6, 1.2], "prim": "box", "material": "stone"},
+        ],
+        "camera": {"position": [0, -12, 3], "look_at": [0, 8, 2]},
+        "ground": {"width": 30, "depth": 30},
+        "palette": ["#333333", "#777777", "#bbbbbb", "#eeeeee"],
+    }
+    layout = planner._normalize_layout(raw, "雪山小镇街角木屋", 16)
+    trees = [o for o in layout["objects"] if o["prim"] == "foliage"]
+    check("a generic forest is split into species groves", len(trees) >= 2,
+          str([(o["label"], o.get("species")) for o in trees]))
+    check("split groves carry an explicit species", all(o.get("species") for o in trees))
+    check("split groves stay inside the original plot",
+          all(abs(o["pos"][0] - 6) <= 8 and abs(o["pos"][1] - 8) <= 8 for o in trees))
+    check("vision details survive normalisation", len(layout.get("details") or []) == 2,
+          str(layout.get("details")))
+    check("details are anchored to a real object",
+          all(d["anchor"] == "o01" for d in layout["details"]))
+    merged = planner.merge_parts(
+        [{"name": "木招牌", "id": "p01"}, {"name": "烟囱", "id": "p02"}],
+        [{"name": "木招牌", "id": "p03"}, {"name": "长椅", "id": "p04"}], 3)
+    check("vision parts win and duplicates are dropped",
+          [p["name"] for p in merged["parts"]] == ["木招牌", "烟囱", "长椅"],
+          str([p["name"] for p in merged["parts"]]))
+
+
+def test_texture_capability() -> None:
+    print("3d texture capability")
+    from scene_forge import config
+    from scene_forge.providers import modelgen
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        hub = root / "HuggingFaceHub" / "models--tencent--Hunyuan3D-2.1" / "blobs"
+        hub.mkdir(parents=True)
+        # same state as the real machine: only .incomplete fragments, no weights
+        (hub / "a.incomplete").write_bytes(b"x" * 64)
+        settings = {"env": {"hunyuan_dir": str(root), "hunyuan_url": "http://127.0.0.1:8081"},
+                    "providers": {"hunyuan": {"texture": True}}}
+        capable, reason = modelgen.hunyuan_paint_capability(settings)
+        check("incomplete paint weights block texturing", not capable and "paint 权重" in reason, reason)
+        check("config probe agrees", config._paint_weights_ready(str(root)) is False)
+
+        # a textured request must be downgraded before hitting the 11-minute worker
+        doc = b'{"asset":{"version":"2.0"}}'
+        doc += b" " * ((4 - len(doc) % 4) % 4)
+        chunk = len(doc).to_bytes(4, "little") + (0x4E4F534A).to_bytes(4, "little") + doc
+        glb = (b"glTF" + (2).to_bytes(4, "little")
+               + (12 + len(chunk)).to_bytes(4, "little") + chunk)
+        captured: dict = {}
+
+        class _Resp:
+            status_code = 200
+            content = glb
+            text = ""
+
+        def _fake_post(url, json=None, timeout=None):
+            captured.update(json or {})
+            return _Resp()
+
+        ref = root / "ref.png"
+        ref.write_bytes(b"\x89PNG\r\n\x1a\n")
+        logs: list[str] = []
+        old_post = modelgen.requests.post
+        modelgen.requests.post = _fake_post
+        try:
+            res = modelgen._hunyuan_generate(settings, str(ref), {"id": "t1"},
+                                             root / "out.glb", logs.append)
+        finally:
+            modelgen.requests.post = old_post
+        check("textured request is downgraded before POST", captured.get("texture") is False, str(captured))
+        check("skip reason is reported", bool(res.get("texture_blocked")), str(res))
+        check("no texture is claimed", res.get("textured") is False, str(res))
+        check("user intent is still recorded", res.get("texture_requested") is True, str(res))
+        check("skip is logged", any("跳过" in m for m in logs), str(logs))
+    ok, why = modelgen.hunyuan_paint_capability(config.DEFAULT_SETTINGS)
+    check("default settings do not enable an impossible texture stage", not ok, why)
+
+
 def main() -> int:
     test_naming()
     test_library()
@@ -478,6 +570,8 @@ def main() -> int:
     test_audit()
     test_auto_policy()
     test_auto_sequence()
+    test_planner_granularity()
+    test_texture_capability()
     test_resources()
     print()
     if FAILED:

@@ -78,17 +78,29 @@ def main() -> int:
         print("FAIL: a layout re-run threw away usable models")
         return 1
 
-    # moving one object must drop exactly that one (pick one that has a model)
+    # moving one object must keep its model and sync the new position (v2 sig),
+    # while changing its planned size must invalidate exactly that one model
     layout = project.data["layout"]
     target_id = models[0]["id"]
     moved = next(o for o in layout["objects"] if o["id"] == target_id)
-    moved["pos"] = [float(moved["pos"][0]) + 4.0, float(moved["pos"][1]), float(moved["pos"][2])]
+    new_pos = [float(moved["pos"][0]) + 4.0, float(moved["pos"][1]), float(moved["pos"][2])]
+    moved["pos"] = list(new_pos)
+    project.save()
+    pipeline.reconcile_models(project, layout)
+    kept_moved = [m for m in project.data.get("models") or [] if m.get("status") == "done"]
+    synced = next((m for m in kept_moved if m["id"] == target_id), {})
+    print(f"after moving one object: kept={len(kept_moved)}")
+    if len(kept_moved) != len(kept) or synced.get("pos") != new_pos:
+        print("FAIL: moving an object should keep its model and sync pos")
+        return 1
+
+    moved["size"] = [float(moved["size"][0]) + 2.0, float(moved["size"][1]), float(moved["size"][2])]
     project.save()
     pipeline.reconcile_models(project, layout)
     kept2 = [m for m in project.data.get("models") or [] if m.get("status") == "done"]
-    print(f"after moving one object: kept={len(kept2)}")
+    print(f"after resizing one object: kept={len(kept2)}")
     if len(kept2) >= len(kept):
-        print("FAIL: moving an object did not invalidate its model")
+        print("FAIL: resizing an object did not invalidate its model")
         return 1
 
     t4 = run(project, settings, 4, pipeline.run_step4)

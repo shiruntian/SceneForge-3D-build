@@ -11,7 +11,7 @@ from typing import Any
 
 import requests
 
-MAX_TOKENS = 1500
+MAX_TOKENS = 4096
 
 
 class LLMError(RuntimeError):
@@ -20,16 +20,21 @@ class LLMError(RuntimeError):
 
 def _strip_json(text: str) -> str:
     text = (text or "").strip()
+    # Strip <think>...</think> reasoning blocks emitted by thinking models
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
     text = re.sub(r"^\x60{3}(?:json)?\s*", "", text)
     text = re.sub(r"\s*\x60{3}$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start >= 0 and end > start:
-        return text[start : end + 1]
-    start = text.find("[")
-    end = text.rfind("]")
-    if start >= 0 and end > start:
-        return text[start : end + 1]
+    obj_s, obj_e = text.find("{"), text.rfind("}")
+    arr_s, arr_e = text.find("["), text.rfind("]")
+    # Pick whichever outermost JSON structure begins first (preserves top-level arrays)
+    candidates = []
+    if obj_s >= 0 and obj_e > obj_s:
+        candidates.append((obj_s, obj_e))
+    if arr_s >= 0 and arr_e > arr_s:
+        candidates.append((arr_s, arr_e))
+    if candidates:
+        s, e = min(candidates, key=lambda pair: pair[0])
+        return text[s : e + 1]
     return text
 
 
@@ -53,11 +58,12 @@ class LLMClient:
         url = (self.settings["env"].get("ollama_url") or "").rstrip("/")
         if not url:
             raise LLMError("未配置 Ollama 地址")
-        model = self.model or self.settings["providers"].get("ollama", {}).get("model") or "qwen3:8b"
+        model = self.model or self.settings["providers"].get("ollama", {}).get("model") or "qwen3-4b-nothink:latest"
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
+            "keep_alive": 0,
             "options": {"temperature": 0.65, "num_predict": MAX_TOKENS},
         }
         if json_mode:
@@ -90,10 +96,14 @@ class LLMClient:
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         r = requests.post(base + "/chat/completions", json=body, headers=headers, timeout=240)
+        if r.status_code == 400 and json_mode:
+            body.pop("response_format", None)
+            r = requests.post(base + "/chat/completions", json=body, headers=headers, timeout=240)
         if r.status_code >= 400:
             raise LLMError(f"云端对话接口返回 {r.status_code}: {r.text[:200]}")
         data = r.json()
-        return data["choices"][0]["message"]["content"]
+        msg = (data["choices"][0].get("message") or {})
+        return msg.get("content") or msg.get("reasoning_content") or ""
 
     def chat(self, system: str, user: str, json_mode: bool = True) -> str:
         messages = [
@@ -118,18 +128,25 @@ class LLMClient:
 
 
 def make_client(settings: dict, step_cfg: dict) -> LLMClient:
-    provider = (step_cfg or {}).get("provider") or "ollama"
+    provider = str((step_cfg or {}).get("provider") or "ollama").lower()
+    if provider in ("none", "external", "heuristic"):
+        raise LLMError("当前规划器设为不使用内置大模型（" + provider + "）")
     if provider in ("openai_chat", "vision"):
         return LLMClient(settings, provider, step_cfg.get("model") or "")
     return LLMClient(settings, "ollama", step_cfg.get("model") or "")
 
 
 def llm_ready(settings: dict, provider: str) -> tuple[bool, str]:
-    if provider in ("openai_chat", "vision"):
-        cfg = settings["providers"].get(provider, {})
-        if not (cfg.get("base_url") or "").strip():
+    prov = str(provider or "").lower()
+    if prov in ("none", "external", "heuristic"):
+        return True, ""
+    if prov in ("openai_chat", "vision"):
+        cfg = settings["providers"].get(prov, {})
+        base = (cfg.get("base_url") or "").strip()
+        if not base:
             return False, "云端对话 API 地址为空"
-        if not (cfg.get("api_key") or "").strip():
+        is_local = any(h in base.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+        if not is_local and not (cfg.get("api_key") or "").strip():
             return False, "云端对话 API Key 为空"
         return True, ""
     url = (settings["env"].get("ollama_url") or "").rstrip("/")

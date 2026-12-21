@@ -609,10 +609,12 @@ def make_material_graph(kind, color, texture_path):
                 nsample = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSampleParameter2D, -820, -160)
                 nsample.set_editor_property("parameter_name", "NormalTex")
                 nsample.set_editor_property("texture", nor)
+                try:
+                    nsample.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
+                except Exception:
+                    pass
                 mel.connect_material_expressions(coord, "", nsample, "UVs")
-                nmap = mel.create_material_expression(mat, unreal.MaterialExpressionNormalMap, -420, -160)
-                mel.connect_material_expressions(nsample, "RGB", nmap, "Color")
-                mel.connect_material_property(nmap, "", unreal.MaterialProperty.MP_NORMAL)
+                mel.connect_material_property(nsample, "RGB", unreal.MaterialProperty.MP_NORMAL)
             if rough_tex:
                 rsample = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSampleParameter2D, -820, -420)
                 rsample.set_editor_property("parameter_name", "RoughTex")
@@ -626,10 +628,11 @@ def make_material_graph(kind, color, texture_path):
                 pass
         else:
             mel.connect_material_property(base, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
-        rough = mel.create_material_expression(mat, unreal.MaterialExpressionScalarParameter, -420, -180)
-        rough.set_editor_property("parameter_name", "Roughness")
-        rough.set_editor_property("default_value", float(REPORT.get("roughness", 0.6)))
-        mel.connect_material_property(rough, "", unreal.MaterialProperty.MP_ROUGHNESS)
+        if not rough_tex:
+            rough = mel.create_material_expression(mat, unreal.MaterialExpressionScalarParameter, -420, -180)
+            rough.set_editor_property("parameter_name", "Roughness")
+            rough.set_editor_property("default_value", float(REPORT.get("roughness", 0.6)))
+            mel.connect_material_property(rough, "", unreal.MaterialProperty.MP_ROUGHNESS)
         # diagnostic + safety: if the meshes arrive with inverted winding, a
         # two-sided material still shows them instead of a black silhouette
         try:
@@ -919,8 +922,8 @@ def main():
             warn("找不到导入的网格：" + str(obj.get("id")))
             continue
         pos = obj.get("ue_location") or [0, 0, 0]
-        rot = obj.get("ue_rotation") or [0, 0, 0]
-        actor = spawn_actor(unreal.StaticMeshActor, pos, rot)
+        obj_rot = obj.get("ue_rotation") or [0, 0, 0]
+        actor = spawn_actor(unreal.StaticMeshActor, pos, obj_rot)
         try:
             actor.set_actor_label("SF_" + str(obj.get("id") or "mesh"))
         except Exception:
@@ -928,11 +931,6 @@ def main():
         try:
             comp = actor.get_component_by_class(unreal.StaticMeshComponent)
             comp.set_static_mesh(mesh)
-            existing = None
-            try:
-                existing = comp.get_material(0)
-            except Exception:
-                existing = None
             # generated graphs do not always compile on a fresh project; the grey
             # engine material always does, so the scene is at least readable
             fallback = None
@@ -940,13 +938,14 @@ def main():
                 fallback = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/BasicShapeMaterial")
             except Exception:
                 fallback = None
+            is_terrain = str(obj.get("kind") or "") == "terrain"
             if os.environ.get("SF_UE_GRID") == "1":
                 try:
                     fallback = unreal.EditorAssetLibrary.load_asset("/Engine/EngineMaterials/WorldGridMaterial")
                 except Exception:
                     pass
                 mat = fallback
-            elif str(obj.get("kind") or "") == "terrain":
+            elif is_terrain:
                 mat = materials.get("terrain") or materials.get(obj.get("material") or "stone") or fallback
             else:
                 mat = materials.get(obj.get("material") or "stone") or fallback
@@ -957,7 +956,18 @@ def main():
                 except Exception:
                     slots = 1
                 for slot in range(slots):
-                    comp.set_material(slot, mat)
+                    existing = None
+                    try:
+                        existing = comp.get_material(slot)
+                    except Exception:
+                        existing = None
+                    # Preserve embedded PBR materials from TRELLIS/Poly Haven/FBX;
+                    # only replace empty/engine-default slots (or terrain/grid override).
+                    ex_path = str(existing.get_path_name()) if existing else ""
+                    is_default = (not existing or "WorldGridMaterial" in ex_path
+                                  or "DefaultMaterial" in ex_path or "BasicShapeMaterial" in ex_path)
+                    if is_terrain or os.environ.get("SF_UE_GRID") == "1" or is_default:
+                        comp.set_material(slot, mat)
             # static + no baked lightmaps = black in Lit view; keep it movable so
             # Lumen / dynamic lights actually reach the surface
             comp.set_mobility(unreal.ComponentMobility.MOVABLE)
@@ -1018,10 +1028,29 @@ def main():
     configure_meshes(objs, verbose=len(REPORT.get("objects") or []) == 0)
     try:
         les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
-        les.save_current_level()
-        note("save", True, "level saved")
+        # save_current_level() returns a bool and UE's SavePackage can still
+        # fail internally (e.g. the .umap is locked by a second editor instance)
+        # while the Python call raises nothing. Verify the package on disk
+        # instead of trusting the call, otherwise ue_result.json reports a
+        # green "level saved" for an empty 8 KB level and the viewport is black.
+        ok = les.save_current_level()
+        lvl = str(data.get("level_name") or "SceneForge")
+        level_path = Path(unreal.Paths.project_content_dir()) / "SceneForge" / (lvl + ".umap")
+        size = level_path.stat().st_size if level_path.is_file() else 0
+        actors = len(unreal.EditorLevelLibrary.get_all_level_actors())
+        if ok is False or size < 12000 or actors < 2:
+            note("save", False,
+                 "关卡未落盘（save=%s, umap=%d B, actors=%d）；"
+                 "常见原因是另一个 UnrealEditor 已打开同一 .uproject 锁住了 .umap，"
+                 "请关闭它后重跑第 6 步" % (ok, size, actors))
+            REPORT["ok"] = False
+            REPORT["save_failed"] = True
+        else:
+            note("save", True, "level saved (%d B, %d actors)" % (size, actors))
     except Exception as exc:
-        warn("保存关卡失败：{}".format(exc))
+        note("save", False, "保存关卡失败：{}".format(exc))
+        REPORT["ok"] = False
+        REPORT["save_failed"] = True
     unreal.EditorAssetLibrary.save_directory(ROOT, only_if_is_dirty=False, recursive=True)
     if os.environ.get("SF_UE_SHOT"):
         try:
@@ -1042,9 +1071,11 @@ def main():
             REPORT.setdefault("shots", []).append(_target if Path(_target).is_file() else str(_src))
         except Exception as exc:
             warn("截图失败：{}".format(exc))
-    REPORT["ok"] = True
+    # Do not overwrite a save failure recorded above with a blanket success.
+    if not REPORT.get("save_failed"):
+        REPORT["ok"] = True
     write_result()
-    note("done", True, "{} objects placed".format(placed))
+    note("done", not REPORT.get("save_failed", False), "{} objects placed".format(placed))
 
 
 try:
@@ -1054,18 +1085,6 @@ except Exception:
     REPORT["error"] = traceback.format_exc()[-2000:]
     write_result()
     unreal.log_error("[SceneForge] import failed:\n" + REPORT["error"])
-
-if os.environ.get("SF_UE_SHOT"):
-    try:
-        import time as _time
-        _time.sleep(6.0)  # let the viewport finish its first frame
-        _path = os.environ["SF_UE_SHOT"]
-        unreal.AutomationLibrary.take_high_res_screenshot(1920, 1080, _path)
-        REPORT.setdefault("shots", []).append(_path)
-        write_result()
-        note("screenshot", True, _path)
-    except Exception as exc:
-        warn("截图失败：{}".format(exc))
 
 if os.environ.get("SF_UE_QUIT") == "1":
     try:
@@ -1134,7 +1153,11 @@ def prepare(settings: dict, project_id: str, project_name: str, manifest: dict, 
     """Write a runnable UE project + import script; returns all paths."""
     root = engine_root(settings)
     safe = "".join(c for c in project_name if c.isascii() and (c.isalnum() or c in "-_")) or ""
-    if not safe:
+    # A CJK display name can leave nothing but a stray '-' (e.g. "全流程实测-雪山木屋"
+    # -> "-"), which produced a project literally named "-.uproject" under ue/-.
+    # Require at least one alphanumeric character and strip leading/trailing dashes.
+    safe = safe.strip("-_")
+    if not any(ch.isalnum() for ch in safe):
         # UE project name must stay ASCII; keep the display name inside the manifest
         safe = "SceneForge_" + str(project_id)[-6:]
     uproject_dir = root / safe
@@ -1179,6 +1202,11 @@ def prepare(settings: dict, project_id: str, project_name: str, manifest: dict, 
 
     manifest_path = uproject_dir / "scene_manifest.json"
     result_path = uproject_dir / "ue_result.json"
+    if result_path.is_file():
+        try:
+            result_path.unlink()
+        except OSError:
+            pass
     manifest = dict(manifest)
     manifest["project_name"] = safe
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1217,8 +1245,15 @@ def launch(settings: dict, prepared: dict, log=lambda m: None) -> dict:
     log("启动 UE：" + " ".join(cmd[:2]) + ("（headless）" if headless else ""))
     out_log = Path(prepared["dir"]) / "ue_launch.log"
     try:
-        fh = open(out_log, "ab")
-        proc = subprocess.Popen(cmd, stdout=fh, stderr=fh, cwd=prepared["dir"], env=env)
+        # Detach the editor from the caller's process tree. A short-lived
+        # launcher (CLI verification, automation, a workbench request that
+        # returns) would otherwise take the editor down with it on Windows job
+        # objects, aborting the import right after the level was saved.
+        flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                 | getattr(subprocess, "DETACHED_PROCESS", 0))
+        with open(out_log, "ab") as fh:
+            proc = subprocess.Popen(cmd, stdout=fh, stderr=fh, cwd=prepared["dir"],
+                                    env=env, creationflags=flags)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "detail": f"启动失败：{exc}"}
     return {

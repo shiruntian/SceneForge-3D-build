@@ -140,78 +140,127 @@ class Job:
         }
 
     def persist(self, force: bool = False) -> None:
-        now = time.time()
-        if not force and now - self._last_persist < 1.2:
-            return
-        self._last_persist = now
-        try:
-            self.project.update_job(self.snapshot(), force=force)
-        except Exception:
-            pass
+        # Control requests and the worker both write the same jobs.json.tmp.
+        with self._lock:
+            now = time.time()
+            if not force and now - self._last_persist < 1.2:
+                return
+            self._last_persist = now
+            try:
+                self.project.update_job(self.snapshot(), force=force)
+            except Exception:
+                pass
 
 
 class JobManager:
     def __init__(self):
         self._jobs: dict[str, Job] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._active: dict[str, Job] = {}
         self._lock = threading.Lock()
 
     def get(self, job_id: str) -> Job | None:
-        return self._jobs.get(job_id)
+        with self._lock:
+            return self._jobs.get(job_id)
 
     def active_for(self, project_id: str) -> list[Job]:
-        return [j for j in self._jobs.values() if j.project.data.get("id") == project_id and j.status in ("running", "paused")]
-
-    def start(self, project, step: int, kind: str, title: str, target: Callable[[Job], dict], total: int = 0) -> Job:
-        job = Job(project, step, kind, title, total)
         with self._lock:
+            job = self._active.get(project_id)
+            return [job] if job else []
+
+    def start(self, project, step: int, kind: str, title: str, target: Callable[[Job], dict],
+              total: int = 0, *, wait: bool = False) -> Job:
+        """Reserve one project until its final snapshot is written, also for inline calls."""
+        job = Job(project, step, kind, title, total)
+        pid = project.data["id"]
+        # Auto owns all six step states. An independent asset only uses job storage.
+        manages_step = kind not in ("auto", "single-model")
+        with self._lock:
+            active = self._active.get(pid)
+            if active:
+                raise RuntimeError(f"该工程已有正在进行的任务：{active.title}（job_id={active.id}）")
+            self._active[pid] = job
             self._jobs[job.id] = job
-        project.add_job(job.snapshot())
-        project.set_step(step, status="running", progress=0, error="", summary=title)
-        job.say("开始：" + title)
+
+        def release() -> None:
+            with self._lock:
+                self._threads.pop(job.id, None)
+                self._active.pop(pid, None)
 
         def runner() -> None:
             try:
+                job.checkpoint()
                 result = target(job) or {}
                 job.result = result if isinstance(result, dict) else {"value": result}
+                if manages_step:
+                    state = project.step(step)
+                    failed = job.result.get("failed") if step in (3, 4) else None
+                    if failed or state.get("status") == "error":
+                        detail = "失败：" + ", ".join(map(str, failed)) if failed else "任务未完成"
+                        job.status = "error"
+                        job.error = (state.get("error") or detail)[:600]
+                        job.say(job.error)
+                        if state.get("status") != "error":
+                            project.set_step(step, status="error", progress=job.percent, error=job.error)
+                        return
+                    # Planning or building just a subset can succeed while step 4
+                    # still has unbuilt parts. Keep the pipeline's summary and progress.
+                    if state.get("status") != "planned":
+                        project.set_step(step, status="done", progress=100,
+                                         summary=job.result.get("summary") or title,
+                                         finished_at=time.time())
                 job.status = "done"
                 job.done = job.total or job.done
-                job.ended_at = time.time()
-                job.message = "已完成"
                 job.say("完成，用时 %.1fs" % job.elapsed)
-                # the auto director drives all six steps itself; marking step 1
-                # done with the auto summary would overwrite its real result
-                if job.kind != "auto":
-                    project.set_step(step, status="done", progress=100,
-                                     summary=(result or {}).get("summary") or title,
-                                     finished_at=time.time())
             except JobCancelled:
                 job.status = "cancelled"
-                job.ended_at = time.time()
-                job.message = "已取消"
                 job.say("已取消")
-                project.set_step(step, status="paused", progress=job.percent,
-                                 summary="已取消 · 可从断点继续")
+                if manages_step:
+                    project.set_step(step, status="paused", progress=job.percent,
+                                     summary="已取消 · 可从断点继续")
             except Exception as exc:  # noqa: BLE001
                 job.status = "error"
                 job.error = str(exc)[:600]
-                job.ended_at = time.time()
                 job.say("失败：" + str(exc)[:300])
                 project.log(step, "任务失败：" + traceback.format_exc()[-1200:])
-                project.set_step(step, status="error", progress=job.percent, error=str(exc)[:400])
+                if manages_step:
+                    project.set_step(step, status="error", progress=job.percent, error=str(exc)[:400])
             finally:
+                job.ended_at = time.time()
                 job.persist(force=True)
-                with self._lock:
-                    self._threads.pop(job.id, None)
+                release()
 
-        thread = threading.Thread(target=runner, name=job.id, daemon=True)
-        with self._lock:
-            self._threads[job.id] = thread
-        thread.start()
+        step_started = False
+        try:
+            project.add_job(job.snapshot())
+            if manages_step:
+                project.set_step(step, status="running", progress=0, error="", summary=title)
+                step_started = True
+            job.say("开始：" + title)
+            if not wait:
+                thread = threading.Thread(target=runner, name=job.id, daemon=True)
+                with self._lock:
+                    self._threads[job.id] = thread
+                thread.start()
+        except Exception as exc:
+            job.status = "error"
+            job.error = str(exc)[:600]
+            job.ended_at = time.time()
+            try:
+                job.persist(force=True)
+                if step_started:
+                    project.set_step(step, status="error", error=job.error)
+            finally:
+                release()
+            raise
+        if wait:
+            runner()
         return job
 
     def stop_all(self) -> None:
-        for job in list(self._jobs.values()):
+        with self._lock:
+            jobs = list(self._active.values())
+        for job in jobs:
             if job.status in ("running", "paused"):
                 job.cancel()
 

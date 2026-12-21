@@ -12,9 +12,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_CANDIDATES = [
-    (r"C:\\Windows\\Fonts\\msyh.ttc", 0),
-    (r"C:\\Windows\\Fonts\\simhei.ttf", 0),
-    (r"C:\\Windows\\Fonts\\simsun.ttc", 0),
+    (r"C:\Windows\Fonts\msyh.ttc", 0),
+    (r"C:\Windows\Fonts\simhei.ttf", 0),
+    (r"C:\Windows\Fonts\simsun.ttc", 0),
     ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
 ]
 
@@ -26,6 +26,7 @@ CATEGORY_FILL = {
     "prop": (150, 156, 170),
     "furniture": (150, 156, 170),
     "vegetation": (104, 142, 104),
+    "foliage": (104, 142, 104),
     "water": (110, 150, 180),
     "structure": (168, 162, 150),
 }
@@ -96,7 +97,7 @@ def render_layout_map(layout: dict, title: str, out_path: Path, size_px: int = 1
         draw.line([(x0, y0), (x1, y1)], fill=(0, 0, 0, 16), width=1)
         gy += step
 
-    label_font = _font(max(15, int(scale * 0.9)))
+    label_font = _font(min(34, max(15, int(scale * 0.9))))
     small_font = _font(15)
     title_font = _font(30)
 

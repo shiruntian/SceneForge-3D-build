@@ -156,7 +156,12 @@ def build_canny(src: str, dst) -> bool:
         from PIL import Image, ImageFilter
 
         img = Image.open(src).convert("L")
-        img = img.resize((1024, 576)) if img.size[0] >= img.size[1] else img.resize((576, 1024))
+        # Preserve aspect ratio while capping longest side to 1024 px
+        w, h = img.size
+        scale = min(1.0, 1024.0 / max(w, h, 1))
+        nw, nh = max(64, int(round(w * scale))), max(64, int(round(h * scale)))
+        if (nw, nh) != (w, h):
+            img = img.resize((nw, nh))
         edges = img.filter(ImageFilter.FIND_EDGES)
         px = list(edges.getdata())
         out = Image.new("L", edges.size, 0)
@@ -174,12 +179,51 @@ def build_canny(src: str, dst) -> bool:
 def controlnets(settings: dict) -> list[str]:
     url = (settings["env"].get("comfy_url") or "").rstrip("/")
     try:
-        info = requests.get(url + "/object_info", timeout=8).json()
+        info = requests.get(url + "/object_info/ControlNetLoader", timeout=8).json()
         node = info.get("ControlNetLoader") or {}
         names = (node.get("input", {}).get("required", {}).get("control_net_name") or [[]])[0]
         return [n for n in names if isinstance(n, str)]
     except Exception:
         return []
+
+
+def _poll_comfy_history(url: str, pid: str, timeout: float,
+                        on_note: Callable[[str], None] | None = None) -> dict:
+    """Poll ComfyUI /history/{pid} and fail immediately on execution errors or
+    repeated disconnects instead of hanging for hours."""
+    deadline = time.time() + timeout
+    conn_errors = 0
+    while time.time() < deadline:
+        try:
+            r = requests.get(url + f"/history/{pid}", timeout=15)
+            r.raise_for_status()
+            h = r.json()
+            conn_errors = 0
+        except Exception as exc:  # noqa: BLE001
+            conn_errors += 1
+            if conn_errors >= 8:
+                raise RuntimeError(f"ComfyUI 连接中断（连续 {conn_errors} 次失败）：{str(exc)[:120]}")
+            h = {}
+        entry = h.get(pid) if isinstance(h, dict) else None
+        if isinstance(entry, dict):
+            status = entry.get("status") or {}
+            msgs = status.get("messages") or []
+            for m in msgs:
+                if isinstance(m, (list, tuple)) and m and m[0] in ("execution_error", "execution_interrupted"):
+                    detail = m[1] if len(m) > 1 else ""
+                    if isinstance(detail, dict):
+                        detail = detail.get("exception_message") or json.dumps(detail, ensure_ascii=False)
+                    raise RuntimeError(f"ComfyUI 执行失败：{str(detail)[:240]}")
+            if status.get("status_str") == "error":
+                raise RuntimeError("ComfyUI 返回 error 状态（请检查显存或模型文件）")
+            if entry.get("outputs"):
+                return entry
+            if status.get("completed"):
+                raise RuntimeError("ComfyUI 任务已完成但未产生图像输出")
+        if on_note and int(time.time()) % 5 == 0:
+            on_note("ComfyUI 采样中…")
+        time.sleep(1.2)
+    raise RuntimeError("ComfyUI 生成超时")
 
 
 CONTROL_WORKFLOW = {
@@ -191,7 +235,7 @@ CONTROL_WORKFLOW = {
     "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["4", 1]}},
     "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["4", 1]}},
     "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 576, "batch_size": 1}},
-    "3": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 24, "cfg": 6.5, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 0.82, "model": ["4", 0], "positive": ["13", 0], "negative": ["13", 1], "latent_image": ["5", 0]}},
+    "3": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 24, "cfg": 6.5, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0, "model": ["4", 0], "positive": ["13", 0], "negative": ["13", 1], "latent_image": ["5", 0]}},
     "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
     "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "sf_control"}},
 }
@@ -212,11 +256,11 @@ def generate_controlled(settings: dict, step_cfg: dict, control_path: str, promp
     wf["7"]["inputs"]["text"] = negative
     wf["5"]["inputs"].update({"width": dims[0], "height": dims[1]})
     wf["3"]["inputs"].update({"seed": int(seed) % (2 ** 32), "steps": int(step_cfg.get("steps") or 24), "cfg": float(step_cfg.get("cfg") or 6.5)})
+    out_path = Path(out_path)
     # upload the control image into ComfyUI's input folder through the API
     try:
-        with open(control_path, "rb") as fh:
-            requests.post(url + "/upload/image", files={"image": (os.path.basename(control_path), fh, "image/png")},
-                          data={"overwrite": "true", "type": "input"}, timeout=60)
+        uploaded = _upload(url, control_path)
+        wf["10"]["inputs"]["image"] = uploaded
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"上传控制图失败：{str(exc)[:90]}")
     client_id = uuid.uuid4().hex
@@ -224,20 +268,7 @@ def generate_controlled(settings: dict, step_cfg: dict, control_path: str, promp
     if r.status_code >= 400:
         raise RuntimeError(f"ComfyUI 拒绝任务 {r.status_code}: {r.text[:200]}")
     pid = r.json().get("prompt_id")
-    deadline = time.time() + 900
-    entry = None
-    while time.time() < deadline:
-        try:
-            h = requests.get(url + f"/history/{pid}", timeout=15).json()
-        except Exception:
-            h = {}
-        if pid in h and (h[pid].get("outputs") or h[pid].get("status")):
-            entry = h[pid]
-            if entry.get("outputs"):
-                break
-        time.sleep(1.2)
-    if not entry or not entry.get("outputs"):
-        raise RuntimeError("ControlNet 生成超时")
+    entry = _poll_comfy_history(url, pid, timeout=3600)
     images = []
     for node in entry["outputs"].values():
         images.extend(node.get("images") or [])
@@ -262,8 +293,13 @@ def comfy_available(settings: dict) -> tuple[bool, str]:
         return False, f"ComfyUI 未响应：{str(exc)[:80]}"
 
 
-def wait_comfy(settings: dict, timeout: float = 90.0) -> tuple[bool, str]:
-    """Poll /system_stats until ComfyUI answers (it takes ~10-40 s to boot)."""
+def wait_comfy(settings: dict, timeout: float = 1200.0) -> tuple[bool, str]:
+    """Poll /system_stats until ComfyUI answers.
+
+    ComfyUI 0.41 on this 8 GB machine needs ~10 min to import custom nodes and
+    load SDXL + TRELLIS.2 weights, so a 90 s window used to expire mid-boot and
+    made callers spawn a *second* server. Default to the measured cold-boot time.
+    """
     url = (settings["env"].get("comfy_url") or "").rstrip("/")
     if not url:
         return False, "未配置 ComfyUI 地址"
@@ -291,12 +327,13 @@ def clear_queue(settings: dict) -> bool:
         return False
 
 
-def ensure_comfy(settings: dict, log=lambda m: None, timeout: float = 90.0) -> tuple[bool, str]:
+def ensure_comfy(settings: dict, log=lambda m: None, timeout: float = 1200.0) -> tuple[bool, str]:
     """Reach ComfyUI, starting it from comfy_dir when it is not running.
 
     comfy_mode picks the policy: on-demand (default) starts it only when an
     image step needs it, always keeps it resident, never refuses to launch it so
-    the caller falls back to procedural images.
+    the caller falls back to procedural images. ``launch_comfy`` is idempotent:
+    when a previous boot is still loading, we only wait, never spawn again.
     """
     ok, why = comfy_available(settings)
     if ok:
@@ -308,12 +345,19 @@ def ensure_comfy(settings: dict, log=lambda m: None, timeout: float = 90.0) -> t
     from .. import config
 
     launched = config.launch_comfy(settings)
-    log("ComfyUI 未运行，" + ("正在启动…" if launched.get("ok") else "启动失败：" + str(launched.get("detail"))))
     if not launched.get("ok"):
+        log("ComfyUI 启动失败：" + str(launched.get("detail")))
         return False, launched.get("detail") or why
+    if launched.get("booting"):
+        log(str(launched.get("detail")) + "，等待其就绪…")
+    else:
+        log("ComfyUI 未运行，正在启动…")
     ok, why = wait_comfy(settings, timeout)
     if ok:
+        config.clear_comfy_boot_stamp()
         log("ComfyUI 已就绪")
+    else:
+        log("ComfyUI 冷启动超时：" + str(why)[:120])
     return ok, why
 
 
@@ -325,11 +369,15 @@ def comfy_generate(
     seed: int,
     step_cfg: dict,
     on_note: Callable[[str], None] | None = None,
+    negative: str | None = None,
 ) -> dict:
     url = (settings["env"].get("comfy_url") or "").rstrip("/")
+    out_path = Path(out_path)
     workflow = json.loads(json.dumps(COMFY_WORKFLOW))
     workflow["4"]["inputs"]["ckpt_name"] = step_cfg.get("model") or "sd_xl_base_1.0.safetensors"
     workflow["6"]["inputs"]["text"] = prompt
+    if negative is not None:
+        workflow["7"]["inputs"]["text"] = str(negative)
     workflow["5"]["inputs"]["width"], workflow["5"]["inputs"]["height"] = dims
     workflow["3"]["inputs"].update(
         {
@@ -345,22 +393,7 @@ def comfy_generate(
     pid = r.json().get("prompt_id")
     if not pid:
         raise RuntimeError("ComfyUI 未返回 prompt_id")
-    deadline = time.time() + 900
-    entry = None
-    while time.time() < deadline:
-        try:
-            h = requests.get(url + f"/history/{pid}", timeout=15).json()
-        except Exception:
-            h = {}
-        if pid in h and (h[pid].get("outputs") or h[pid].get("status")):
-            entry = h[pid]
-            if entry.get("outputs"):
-                break
-        if on_note and int(time.time()) % 5 == 0:
-            on_note("ComfyUI 采样中…")
-        time.sleep(1.2)
-    if not entry or not entry.get("outputs"):
-        raise RuntimeError("ComfyUI 超时未产出图像")
+    entry = _poll_comfy_history(url, pid, timeout=3600, on_note=on_note)
     images = []
     for node in entry["outputs"].values():
         images.extend(node.get("images") or [])
@@ -388,17 +421,24 @@ def comfy_generate(
 
 
 # --------------------------------------------------------------------- openai
-def openai_generate(settings: dict, prompt: str, out_path: Path, dims: tuple[int, int], seed: int) -> dict:
+def openai_generate(settings: dict, prompt: str, out_path: Path, dims: tuple[int, int], seed: int,
+                    step_cfg: dict | None = None) -> dict:
     cfg = settings["providers"].get("openai_image", {})
     base = (cfg.get("base_url") or "").rstrip("/")
     key = cfg.get("api_key") or ""
     if not base:
         raise RuntimeError("未配置图像 API 地址")
-    size = f"{dims[0]}x{dims[1]}"
-    # providers validate sizes; clamp to the closest documented pair
-    if size not in {"1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792"}:
-        size = "1536x1024" if dims[0] >= dims[1] else "1024x1536"
-    body = {"model": cfg.get("model") or "gpt-image-1", "prompt": prompt, "n": 1, "size": size}
+    out_path = Path(out_path)
+    model = (step_cfg or {}).get("model") or cfg.get("model") or "gpt-image-1"
+    if dims[0] == dims[1]:
+        size = "1024x1024"
+    elif "dall-e-3" in str(model).lower():
+        size = "1792x1024" if dims[0] > dims[1] else "1024x1792"
+    else:
+        size = f"{dims[0]}x{dims[1]}"
+        if size not in {"1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792"}:
+            size = "1536x1024" if dims[0] > dims[1] else "1024x1536"
+    body = {"model": model, "prompt": prompt, "n": 1, "size": size}
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -415,7 +455,14 @@ def openai_generate(settings: dict, prompt: str, out_path: Path, dims: tuple[int
         out_path.write_bytes(dl.content)
     else:
         raise RuntimeError("图像 API 未返回图像数据")
-    return {"provider": "openai_image", "path": str(out_path), "seed": seed, "width": dims[0], "height": dims[1]}
+    real_w, real_h = dims
+    try:
+        from PIL import Image
+        with Image.open(out_path) as im:
+            real_w, real_h = im.size
+    except Exception:
+        pass
+    return {"provider": "openai_image", "path": str(out_path), "seed": seed, "width": real_w, "height": real_h}
 
 
 # ----------------------------------------------------------------- procedural
@@ -439,6 +486,8 @@ def provider_ready(settings: dict, provider: str) -> tuple[bool, str]:
         cfg = settings["providers"].get("openai_image", {})
         if not (cfg.get("base_url") or "").strip():
             return False, "未配置图像 API 地址"
+        if "openai.com" in str(cfg.get("base_url") or "").lower() and not (cfg.get("api_key") or "").strip():
+            return False, "未配置图像 API Key"
         return True, ""
     return True, ""
 
@@ -459,45 +508,36 @@ def generate(
 ) -> dict:
     provider = provider or "comfyui"
     if provider == "comfyui":
-        return comfy_generate(settings, prompt, out_path, dims, seed, step_cfg, on_note)
+        return comfy_generate(settings, prompt, out_path, dims, seed, step_cfg, on_note, negative=negative)
     if provider == "openai_image":
-        return openai_generate(settings, prompt, out_path, dims, seed)
+        return openai_generate(settings, prompt, out_path, dims, seed, step_cfg=step_cfg)
     return procedural_generate(prompt, out_path, dims, seed, offset, palette)
 
 
 # ---------------------------------------------------------------- img2img + views
 def _upload(url: str, path: str, name: str | None = None) -> str:
+    fname = name or f"sf_{uuid.uuid4().hex[:8]}_{os.path.basename(path)}"
     with open(path, "rb") as fh:
-        requests.post(
+        r = requests.post(
             url + "/upload/image",
-            files={"image": (name or os.path.basename(path), fh, "image/png")},
+            files={"image": (fname, fh, "image/png")},
             data={"overwrite": "true", "type": "input"},
             timeout=120,
         )
-    return name or os.path.basename(path)
+        r.raise_for_status()
+        data = r.json() if r.content else {}
+    return str(data.get("name") or fname)
 
 
-def _run_workflow(settings: dict, wf: dict, out_path, timeout: float = 900.0) -> dict:
+def _run_workflow(settings: dict, wf: dict, out_path, timeout: float = 3600.0) -> dict:
     url = (settings["env"].get("comfy_url") or "").rstrip("/")
+    out_path = Path(out_path)
     client_id = uuid.uuid4().hex
     r = requests.post(url + "/prompt", json={"prompt": wf, "client_id": client_id}, timeout=90)
     if r.status_code >= 400:
         raise RuntimeError(f"ComfyUI 拒绝任务 {r.status_code}: {r.text[:220]}")
     pid = r.json().get("prompt_id")
-    deadline = time.time() + timeout
-    entry = None
-    while time.time() < deadline:
-        try:
-            h = requests.get(url + f"/history/{pid}", timeout=15).json()
-        except Exception:
-            h = {}
-        if pid in h and (h[pid].get("outputs") or h[pid].get("status")):
-            entry = h[pid]
-            if entry.get("outputs"):
-                break
-        time.sleep(1.2)
-    if not entry or not entry.get("outputs"):
-        raise RuntimeError("ComfyUI 生成超时")
+    entry = _poll_comfy_history(url, pid, timeout=timeout)
     images = []
     for node in entry["outputs"].values():
         images.extend(node.get("images") or [])

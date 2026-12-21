@@ -152,8 +152,12 @@ def rescale(layout: dict, factor: float) -> int:
             if isinstance(obj.get(key), list) and len(obj[key]) >= 3:
                 obj[key] = [round(float(v) * k, 3) for v in obj[key]]
         touched += 1
+    seen_shells: set[int] = set()
     for shell in list(layout.get("shells") or []) + ([layout["shell"]] if layout.get("shell") else []):
-        for key in ("cx", "cy", "width", "depth", "base_z", "wall"):
+        if id(shell) in seen_shells:
+            continue
+        seen_shells.add(id(shell))
+        for key in ("cx", "cy", "width", "depth", "base_z", "wall", "roof_rise"):
             if shell.get(key) is not None:
                 shell[key] = round(float(shell[key]) * k, 3)
         shell["storeys"] = [round(float(v) * k, 3) for v in (shell.get("storeys") or [])]
@@ -213,7 +217,13 @@ def calibrate(layout: dict, image_size: tuple[int, int] = (1024, 576)) -> dict:
             label = "楼栋%d" % (index + 1)
             adjustments.append("%s 层高 %s → %s（总高 %.1f m，%d 层）"
                                % (label, before, floors, height, len(floors)))
+            old_n = max(1, len(before))
+            new_n = max(1, len(floors))
             shell["storeys"] = floors
+            if old_n != new_n:
+                for opening in shell.get("openings") or []:
+                    old_idx = max(0, int(opening.get("storey") or 0))
+                    opening["storey"] = min(new_n - 1, int(round(old_idx * (new_n - 1) / max(1, old_n - 1)))) if old_n > 1 else 0
         # openings must live inside their own storey
         for opening in shell.get("openings") or []:
             storey = max(0, min(len(floors) - 1, int(opening.get("storey") or 0)))
@@ -230,6 +240,9 @@ def calibrate(layout: dict, image_size: tuple[int, int] = (1024, 576)) -> dict:
         if aspect > 6.0:
             adjustments.append("楼栋%d 进深过薄（%.1f × %.1f m，长宽比 %.1f），检查是否把围墙当成了建筑"
                                % (index + 1, width, depth, aspect))
+
+    if layout.get("shells") and len(layout["shells"]) == 1 and isinstance(layout.get("shell"), dict):
+        layout["shell"] = layout["shells"][0]
 
     metrology = {
         **geometry,

@@ -1,0 +1,19 @@
+{
+  "_comment": "SceneForge (铸景) 通用 MCP 接入配置示例。请将 command 与 PYTHONPATH 替换为本机实际路径（Windows 请使用双反斜杠）。Stdio 适合 Antigravity / Claude Desktop / Claude Code / Cursor / Codex / Gemini CLI；Streamable HTTP 适合多客户端共享或远程调用。",
+  "mcpServers": {
+    "sceneforge-mcp": {
+      "command": "<PYTHON_312_EXE>",
+      "args": ["-m", "scene_forge.mcp_server"],
+      "env": {
+        "PYTHONPATH": "<PATH_TO_SCENEFORGE>",
+        "PYTHONUTF8": "1"
+      }
+    }
+  },
+  "_http_example": {
+    "note": "先运行 `python run.py`（默认监听 8770，同时提供 Web 工作台和 /mcp）或 `python -m scene_forge.mcp_server --http --port 8771`",
+    "sceneforge-http": {
+      "url": "http://127.0.0.1:8770/mcp"
+    }
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "env": {
+    "blender_exe": "C:\\Program Files\\Blender Foundation\\Blender 3.6\\blender.exe",
+    "pipeline_dir": "",
+    "python_exe": "",
+    "ue_editor": "",
+    "ue_project": "",
+    "comfy_dir": "",
+    "comfy_url": "http://127.0.0.1:8188",
+    "comfy_mode": "on-demand",
+    "ollama_url": "http://127.0.0.1:11434",
+    "allow_ollama_unload": false,
+    "hunyuan_dir": "",
+    "hunyuan_url": "http://127.0.0.1:8081",
+    "tripo_key": "",
+    "blender_mcp_host": "127.0.0.1:9876",
+    "projects_root": "",
+    "engine_root": ""
+  },
+  "steps": {
+    "1": {
+      "provider": "comfyui",
+      "candidates": 12,
+      "model": "sd_xl_base_1.0.safetensors",
+      "count": 4,
+      "ratio": "16:9",
+      "style_spread": 0.55,
+      "steps": 26,
+      "cfg": 6.5,
+      "extra_prompt": ""
+    },
+    "2": {
+      "provider": "vision",
+      "multi_view": true,
+      "aux_views": 2,
+      "controlnet": false,
+      "model": "deepseek-flash",
+      "object_limit": 16,
+      "exterior_only": true,
+      "extra_prompt": ""
+    },
+    "3": {
+      "provider": "trellis",
+      "model": "",
+      "faces": 30000,
+      "use_texture": true,
+      "use_pipeline": false,
+      "extra_prompt": "",
+      "hero": true
+    },
+    "4": {
+      "provider": "procedural",
+      "model": "",
+      "faces": 2500,
+      "limit": 12,
+      "use_texture": true,
+      "use_pipeline": false,
+      "interval_ms": 0
+    },
+    "5": {
+      "provider": "ollama",
+      "model": "qwen3-4b-nothink:latest",
+      "extra_prompt": "",
+      "time_of_day": "dusk",
+      "hero_replace_shell": true,
+      "hero_fill": 1.25,
+      "use_species_library": true,
+      "use_catalog": true
+    },
+    "6": {
+      "provider": "unreal",
+      "model": "",
+      "project_name": "",
+      "time_of_day": "dusk",
+      "light_intensity": 3.14,
+      "fog_density": 0.025,
+      "fog_color": "#b9a184",
+      "roughness": 0.62,
+      "import_mode": "fbx"
+    }
+  },
+  "providers": {
+    "comfyui": {
+      "kind": "image",
+      "label": "ComfyUI 本地",
+      "checkpoint": "sd_xl_base_1.0.safetensors"
+    },
+    "openai_image": {
+      "kind": "image",
+      "label": "OpenAI 兼容图像 API",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-image-1"
+    },
+    "ollama": {
+      "kind": "llm",
+      "label": "Ollama 本地",
+      "model": "qwen3-4b-nothink:latest"
+    },
+    "openai_chat": {
+      "kind": "llm",
+      "label": "OpenAI 兼容对话 API",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "",
+      "model": "deepseek-flash"
+    },
+    "vision": {
+      "kind": "vision",
+      "label": "视觉模型（读场景图）",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "",
+      "model": "deepseek-flash"
+    }
+  }
+}

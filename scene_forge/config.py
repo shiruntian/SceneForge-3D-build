@@ -48,6 +48,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         # never: never start it, fall back to procedural images
         "comfy_mode": "on-demand",
         "ollama_url": "http://127.0.0.1:11434",
+        # Opt in only on dedicated workstations where Ollama can be evicted.
+        "allow_ollama_unload": False,
         "hunyuan_dir": r"D:\aimodel\Hunyuan3D2\Hunyuan3D2_WinPortable",
         "hunyuan_url": "http://127.0.0.1:8081",
         "tripo_key": "",
@@ -86,6 +88,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             # pass would destroy them. The provider also hard-skips it.
             "use_pipeline": False,
             "extra_prompt": "",
+            # one high-quality TRELLIS.2 mesh for the main building, cached in
+            # project.hero and swapped in by step 5 instead of the parametric box
+            "hero": True,
         },
         "4": {
             "provider": "procedural",
@@ -100,6 +105,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "provider": "ollama",
             "model": "qwen3-4b-nothink:latest",
             "extra_prompt": "",
+            "time_of_day": "dusk",
+            "hero_replace_shell": True,
+            "hero_fill": 1.25,
+            "use_species_library": True,
+            "use_catalog": True,
         },
         "6": {
             "provider": "unreal",
@@ -108,7 +118,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "time_of_day": "dusk",
             "light_intensity": 3.14,
             "fog_density": 0.025,
-            "fog_color": "#8fa4b3",
+            "fog_color": "#b9a184",
             "roughness": 0.62,
             "import_mode": "fbx",
         },
@@ -155,7 +165,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "label": "TRELLIS.2 本地（ComfyUI 原生 PBR）",
             "url": "http://127.0.0.1:8188",
             "template": "trellis2_image2model.json",
-            "timeout": 5400,
+            "timeout": 14400,
             "crop": 512,
             "target_resolution": 1024,
             "atlas": 1024,
@@ -403,7 +413,7 @@ def probe_trellis(settings: dict) -> dict:
 
 
 def probe_tripo(settings: dict) -> dict:
-    key = _nz(settings["env"].get("tripo_key"))
+    key = _nz(settings["env"].get("tripo_key")) or _nz((settings.get("providers", {}).get("tripo") or {}).get("api_key"))
     if not key:
         return {"status": "off", "detail": "未填写 API Key"}
     return {"status": "ok", "detail": "已填写 Key（首次生成时验证）"}
@@ -418,9 +428,8 @@ def probe_ue(settings: dict) -> dict:
     version = "?"
     if build.is_file():
         try:
-            version = json.loads(build.read_text(encoding="utf-8")).get("MajorVersion", "?")
-            minor = json.loads(build.read_text(encoding="utf-8")).get("MinorVersion", 0)
-            version = f"{version}.{minor}"
+            ver_data = json.loads(build.read_text(encoding="utf-8"))
+            version = f"{ver_data.get('MajorVersion', '?')}.{ver_data.get('MinorVersion', 0)}"
         except Exception:
             version = "?"
     info = {"status": "ok", "version": version, "engine": str(root), "detail": f"UE {version}"}
@@ -447,9 +456,10 @@ def probe_blender_mcp(settings: dict) -> dict:
     hostport = _nz(settings["env"].get("blender_mcp_host"))
     if not hostport:
         return {"status": "off", "detail": "未配置 Blender MCP 端口"}
+    is_open = _port_open(hostport)
     return {
-        "status": "ok" if _port_open(hostport) else "warn",
-        "detail": ("端口在线 " + hostport) if _port_open(hostport) else ("端口未监听 " + hostport + "（可选，不影响命令行驱动）"),
+        "status": "ok" if is_open else "warn",
+        "detail": ("端口在线 " + hostport) if is_open else ("端口未监听 " + hostport + "（可选，不影响命令行驱动）"),
     }
 
 
@@ -480,32 +490,138 @@ def detect_environment(settings: dict | None = None) -> list[dict]:
     return out
 
 
-def launch_comfy(settings: dict) -> dict:
-    """Start ComfyUI detached so the image provider becomes usable."""
+# A ComfyUI 0.41 cold boot on this 8 GB machine imports custom nodes and loads
+# SDXL + TRELLIS.2 weights, which takes ~10 minutes. During that whole window
+# /system_stats is silent, so a naive "not answering -> Popen" check races:
+# the workbench endpoint, a prebuild job and a modelling step can each spawn a
+# server and fight over port 8188 / CUDA. Treat any live ComfyUI main.py process
+# as an in-flight boot. Only restart a child launched by this process.
+COMFY_BOOT_GRACE = 1800.0
+_COMFY_STAMP = APP_ROOT / "logs" / "comfy.boot.stamp"
+
+
+def _comfy_reachable(env: dict) -> bool:
+    url = _nz(env.get("comfy_url")).rstrip("/")
+    if not url:
+        return False
+    try:
+        _http_json(url + "/system_stats", timeout=2.0)
+        return True
+    except Exception:
+        return False
+
+
+def _comfy_pids() -> list[int]:
+    """Live ComfyUI main.py processes (venv launcher shim + real server)."""
+    try:
+        from .providers import resources
+        return [int(p) for p in resources._pids("comfy")]
+    except Exception:
+        return []
+
+
+def _comfy_boot_age() -> float | None:
+    try:
+        return max(0.0, time.time() - _COMFY_STAMP.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _comfy_mark_boot() -> None:
+    try:
+        _COMFY_STAMP.parent.mkdir(exist_ok=True)
+        _COMFY_STAMP.touch(exist_ok=True)
+        os.utime(_COMFY_STAMP, None)
+    except OSError:
+        pass
+
+
+def clear_comfy_boot_stamp() -> None:
+    try:
+        _COMFY_STAMP.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def launch_comfy(settings: dict, force_restart: bool = False) -> dict:
+    """Start ComfyUI detached, exactly once per cold boot.
+
+    Returns ``booting=True`` when an existing process is still coming up; the
+    caller should then poll ``wait_comfy()`` rather than launching again.
+    ``force_restart`` applies only to a hung child of this SceneForge instance.
+    """
+    from .providers import resources
+    with resources.launch_lock():
+        return _launch_comfy_locked(settings, force_restart)
+
+
+def _launch_comfy_locked(settings: dict, force_restart: bool) -> dict:
+    from urllib.parse import urlparse
+    from .providers import resources
+
     env = settings["env"]
+    if _comfy_reachable(env):
+        clear_comfy_boot_stamp()
+        return {"ok": True, "detail": "ComfyUI 已在运行"}
+
+    parsed = urlparse(_nz(env.get("comfy_url")) or "http://127.0.0.1:8188")
+    listen_host = parsed.hostname or "127.0.0.1"
+    if listen_host not in ("127.0.0.1", "localhost", "::1"):
+        return {"ok": False, "detail": "配置的 ComfyUI 地址非本机回环地址，未自动启动本地服务。"}
     comfy_dir = Path(_nz(env.get("comfy_dir")))
     main = comfy_dir / "main.py"
-    if not main.is_file():
+    if not _nz(env.get("comfy_dir")) or not main.is_file():
         return {"ok": False, "detail": "未找到 ComfyUI 目录下的 main.py"}
+
+    owned = resources.managed_pid("comfy")
+    pids = list(_comfy_pids())
+    if owned is not None and owned not in pids:
+        pids.append(owned)
+    age = _comfy_boot_age()
+    hung = bool(pids) and age is not None and age > COMFY_BOOT_GRACE
+    if pids and not force_restart and not hung:
+        return {
+            "ok": True,
+            "booting": True,
+            "pids": pids,
+            "detail": "ComfyUI 正在启动中（%d 个进程，已等待 %ds），跳过重复拉起"
+                      % (len(pids), int(age or 0)),
+        }
+
+    if pids and (force_restart or hung):
+        if owned is None:
+            return {"ok": False, "pids": pids,
+                    "detail": "发现外部 ComfyUI 进程，服务尚未响应。已保留现有进程，未重复启动。"}
+        if not resources.stop("comfy"):
+            return {"ok": False, "pids": pids,
+                    "detail": "未能确认本次启动的 ComfyUI 已退出，已跳过重启。"}
+        remaining = _comfy_pids()
+        if remaining:
+            return {"ok": False, "pids": remaining,
+                    "detail": "仍有 ComfyUI 进程，已跳过重复启动。"}
+        clear_comfy_boot_stamp()
+
+    listen_port = str(parsed.port or 8188)
     py = comfy_dir / "venv" / "Scripts" / "python.exe"
     exe = str(py) if py.is_file() else (sys.executable)
-    if _nz(env.get("comfy_url")):
-        try:
-            _http_json(env["comfy_url"].rstrip("/") + "/system_stats", timeout=1.5)
-            return {"ok": True, "detail": "ComfyUI 已在运行"}
-        except Exception:
-            pass
     log = APP_ROOT / "logs"
     log.mkdir(exist_ok=True)
-    fh = open(log / "comfy.out.log", "ab")
-    subprocess.Popen(
-        [exe, "-s", str(main), "--listen", "127.0.0.1", "--port", "8188"],
-        cwd=str(comfy_dir),
-        stdout=fh,
-        stderr=fh,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
-    )
-    return {"ok": True, "detail": "已启动 ComfyUI，等待其加载模型（约 10-40 秒）"}
+    with open(log / "comfy.out.log", "ab") as fh:
+        proc = subprocess.Popen(
+            [exe, "-s", str(main), "--listen", listen_host, "--port", listen_port],
+            cwd=str(comfy_dir),
+            stdout=fh,
+            stderr=fh,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+        resources.register("comfy", proc)
+    _comfy_mark_boot()
+    return {
+        "ok": True,
+        "booting": True,
+        "pids": [proc.pid],
+        "detail": "已启动 ComfyUI（PID %d），冷启动需加载 SDXL/TRELLIS.2 权重，约 5-10 分钟" % proc.pid,
+    }
 
 
 def open_path(path: str) -> dict:

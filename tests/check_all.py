@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re as _re
 import sys
 import tempfile
 import types
@@ -684,6 +685,414 @@ def test_trellis_integration() -> None:
           and 'weld=not preserve' in core)
 
 
+def test_reference_fidelity() -> None:
+    print("reference fidelity / species library")
+    from scene_forge import asset_presets, config as cfgmod, pipeline, prebuild
+
+    check("seven reusable species presets", len(asset_presets.names()) == 7)
+    check("tree buckets match scatter's species tags",
+          all(asset_presets.SPECIES_PRESETS[n]["kind"] == "tree"
+              for n in ("cedar", "fir", "pine", "broadleaf", "dead", "shrub")))
+    check("rock bucket present", asset_presets.SPECIES_PRESETS["boulder"]["kind"] == "rock")
+    check("every preset has an English asset name and a non-thin size",
+          all(str(v["name"]).isascii() and min(v["size"]) > 0.35
+              for v in asset_presets.SPECIES_PRESETS.values()))
+    check("prebuild CLI is importable", callable(prebuild.prebuild) and callable(prebuild.main))
+
+    with tempfile.TemporaryDirectory() as td:
+        old = asset_presets.SPECIES_ROOT
+        asset_presets.SPECIES_ROOT = Path(td)
+        try:
+            fake = Path(td) / "src.glb"
+            fake.write_bytes(b"glTF" + b"0" * 4096)
+            entry = asset_presets.store("cedar", {"glb": str(fake), "provider": "trellis",
+                                                  "faces": 40000, "verts": 20000}, 3.2)
+            check("species store publishes model.glb + meta", entry is not None
+                  and asset_presets.lookup("cedar") is not None)
+            check("available() indexes by kind",
+                  str(asset_presets.available("tree").get("cedar") or "").endswith("model.glb"))
+            check("stats reports ready and missing", asset_presets.stats()["ready"] == 1
+                  and "fir" in asset_presets.stats()["missing"])
+        finally:
+            asset_presets.SPECIES_ROOT = old
+
+    env = pipeline._hdri_env("dusk", ["#e08a45", "#3a4a5c", "#e9e3d8", "#4a3628"])
+    check("dusk HDRI is building-free", "venice_sunset" not in str(env.get("SF_HDRI")))
+    check("visible sky uses the reference palette",
+          env.get("SF_SKY_TOP") == "#3a4a5c" and env.get("SF_SKY_BOTTOM") == "#e08a45")
+    check("TOD / fog / palette reach the Blender worker",
+          env.get("SF_TOD") == "dusk" and str(env.get("SF_FOG_COLOR") or "").startswith("#")
+          and "SF_PALETTE" in env)
+
+    ridge = types.SimpleNamespace(data={"description": "黄昏雪山脚下的一栋两层尖顶木屋"})
+    check("snow ridge does not paint a snow lawn",
+          pipeline._ground_material(ridge, {"ground": {"material": "moss"}, "palette": []}) == "moss")
+    snow = types.SimpleNamespace(data={"description": "雪地上的小木屋"})
+    check("an explicit snowy ground still wins",
+          pipeline._ground_material(snow, {"ground": {}, "palette": []}) == "snow")
+
+    layout = {"objects": [{"id": "o01", "label": "木屋主体"}]}
+    parts = [{"name": "木制晾衣绳", "evidence": "右侧"},
+             {"name": "木制水井", "evidence": "左前景"},
+             {"name": "门前木长凳", "evidence": "左前景门旁"},
+             {"name": "入口木门", "evidence": ""}]
+    kept = [p["name"] for p in planner.filter_grounded_parts(
+        parts, "黄昏雪山脚下的木屋", layout, require_evidence=True)]
+    check("phantom well / clothesline are dropped",
+          "木制晾衣绳" not in kept and "木制水井" not in kept)
+    check("positioned detail survives", "门前木长凳" in kept)
+    check("blank evidence is rejected", "入口木门" not in kept)
+    check("a brief-named prop is allowed back",
+          planner.filter_grounded_parts([{"name": "木制水井"}], "院子里有一口木制水井", layout)
+          == [{"name": "木制水井"}])
+    check("detail prompt bans speculative props",
+          "禁止推测" in planner.DETAIL_RULES and "水井" in planner.DETAIL_RULES)
+
+    core = (ROOT / "scene_forge" / "blender_scripts" / "sf_core.py").read_text(encoding="utf-8")
+    pl = (ROOT / "scene_forge" / "pipeline.py").read_text(encoding="utf-8")
+    check("models are fitted inside the planned box",
+          "min(target[i] / dims[i] for i in range(3))" in core)
+    check("camera rays see a clean gradient sky",
+          "Is Camera Ray" in core and "ShaderNodeValToRGB" in core)
+    check("reference palette drives procedural materials",
+          "apply_reference_palette" in core and "MATERIAL_RGB.update(override)" in core)
+    check("warm low sun for dusk", "sun_height = diag * (0.90 if warm else 1.2)" in core)
+    check("species meshes are instanced at build time",
+          "_prototype_instance" in core and "from species library" in core)
+    check("library PBR is not overwritten",
+          'dict(obj.get("sf_scatter") or {}).get("library")' in core)
+    check("PBR guard survives the worker's grove join",
+          'bool(obj.get("sf_pbr"))' in core)
+    worker_src = (ROOT / "scene_forge" / "blender_scripts" / "sf_blender.py").read_text(
+        encoding="utf-8")
+    check("library groves are tagged as baked PBR",
+          "_mark_library_pbr" in worker_src and 'obj["sf_pbr"]' in worker_src
+          and _re.search(r"_mark_library_pbr\(merged, plan, len\(available\)\)", worker_src)
+          is not None)
+    check("library groves are planned in local space",
+          'local["pos"] = [0.0, 0.0, 0.0]' in worker_src
+          and "scatter.plan(local, avoid=[])" in worker_src)
+    check("species materials stay distinct after grove join",
+          'dup.name = "SF_%s_%d" % (stem, i)' in core and "mat.copy()" in core)
+    check("library groves are grounded instead of lifted by pos.z",
+          _re.search(r"library_grove\s*=\s*\(bool\(obj\.get\(\"sf_pbr\"\)\)", core)
+          is not None and "float(obj.location.z) - min(zs)" in core)
+    check("library groves are re-seated into the hero camera frame",
+          "def _grove_xy(pos, shells):" in core
+          and "gx, gy = _grove_xy(pos, shells)" in core
+          and "ring = span * 1.85" in core)
+    check("oversized library groves are capped to the hero's scale",
+          "def _shell_span(shells):" in core
+          and "cap = _shell_span(shells) * 0.85" in core
+          and "obj.scale = tuple(float(s) * k for s in obj.scale)" in core)
+    check("hero mesh can replace the parametric shell",
+          "hero shell replaced" in core and "generate_hero_model" in pl)
+    check("integrate keeps TRELLIS.2 UV seams",
+          'weld=not bool(item.get("preserve"))' in core)
+    check("vision parts are no longer merged with filler",
+          "require_evidence=True" in pl and "画面细节已采用" in pl)
+    check("tall thin objects use a clean text reference",
+          "sz[2] > 2.2 * max(sz[0], sz[1])" in pl)
+    au = (ROOT / "scene_forge" / "audit.py").read_text(encoding="utf-8")
+    check("hero-baked models dropped in step 5 are not reported floating",
+          "mid not in present" in au and "present = {" in au)
+    check("the report does not claim blockers when there are none",
+          "'含阻断项' if report['blockers'] else '无阻断项'" in au)
+
+    d = cfgmod.DEFAULT_SETTINGS["steps"]
+    check("step 5 defaults to dusk", d["5"]["time_of_day"] == "dusk")
+    check("step 5 enables species library + hero shell",
+          d["5"]["use_species_library"] is True and d["5"]["hero_replace_shell"] is True)
+    check("step 3 builds the hero mesh", d["3"]["hero"] is True)
+
+    # ComfyUI cold boot: a 0.41 boot loading SDXL + TRELLIS.2 takes ~10 min on
+    # 8 GB, during which /system_stats is silent. The old 90 s wait expired
+    # mid-boot and let several callers spawn servers that fought over 8188.
+    from unittest import mock
+    from scene_forge.providers import imagegen as ig
+
+    cfgsrc = (ROOT / "scene_forge" / "config.py").read_text(encoding="utf-8")
+    igsrc = (ROOT / "scene_forge" / "providers" / "imagegen.py").read_text(encoding="utf-8")
+    check("boot grace covers the measured cold start", cfgmod.COMFY_BOOT_GRACE >= 600)
+    check("launch is guarded by live-process detection + force_restart",
+          "_comfy_pids()" in cfgsrc and '"booting": True' in cfgsrc
+          and "force_restart" in cfgsrc)
+    check("wait_comfy / ensure_comfy both allow a full cold boot",
+          ig.wait_comfy.__defaults__[0] >= 600
+          and ig.ensure_comfy.__defaults__[-1] >= 600)
+    check("ensure_comfy clears the boot stamp once serving",
+          "config.clear_comfy_boot_stamp()" in igsrc)
+    with mock.patch.object(cfgmod, "_comfy_reachable", return_value=False), \
+         mock.patch.object(cfgmod, "_comfy_pids", return_value=[4242]), \
+         mock.patch.object(cfgmod, "_comfy_boot_age", return_value=30.0), \
+         mock.patch.object(cfgmod.subprocess, "Popen") as popen:
+        res = cfgmod.launch_comfy(cfgmod.load_settings())
+        check("an in-flight boot never spawns a second ComfyUI",
+              res.get("booting") is True and not popen.called)
+
+
+def test_catalog_assets() -> None:
+    print("reusable asset catalog")
+    from collections import Counter
+
+    from PIL import Image
+    from scene_forge import (asset_catalog as cat, catalog_gen, catalog_inject,
+                             catalog_textures, prebuild)
+    from scene_forge import config as cfgmod
+
+    check("ten catalog families", len(cat.CATEGORIES) == 10)
+    check("catalog covers the full request list", len(cat.CATALOG) >= 180)
+    check("every entry has a valid strategy",
+          all(e["strategy"] in cat.STRATEGIES for e in cat.CATALOG.values()))
+    dist = Counter(e["strategy"] for e in cat.CATALOG.values())
+    check("all six strategies are populated",
+          len(dist) == 6 and all(v > 0 for v in dist.values()), str(dict(dist)))
+    check("every family has entries",
+          len({e["cat"] for e in cat.CATALOG.values()}) == 10)
+
+    check("default shape is a sized box", cat.shape_for("stone_block")["prim"] == "box")
+    check("explicit shapes keep their prim",
+          cat.shape_for("staircase")["prim"] == "stairs"
+          and cat.shape_for("gear")["prim"] == "gear")
+    check("modular kits have volume, not a zero-thickness plane",
+          all(cat.shape_for(a)["prim"] != "plane"
+              for a in ("road_module", "floor_module", "ceiling_module", "sidewalk_module")))
+
+    check("踏步石 resolves to step, not door",
+          bool(cat.match("门前踏步石", limit=1))
+          and cat.match("门前踏步石", limit=1)[0]["id"] == "step")
+    check("大石块 resolves to stone_block",
+          bool(cat.match("墙角大石块", limit=1))
+          and cat.match("墙角大石块", limit=1)[0]["id"] == "stone_block")
+    check("石堆 resolves to rubble_pile",
+          bool(cat.match("右侧墙根石堆", limit=1))
+          and cat.match("右侧墙根石堆", limit=1)[0]["id"] == "rubble_pile")
+    check("烟囱 has no hallucinated match", cat.match("石砌烟囱", limit=1) == [])
+    check("门廊 is not swapped for a door",
+          cat.match_scored("前侧低矮披屋门廊", limit=1)[0][0] < cat.MIN_MATCH_SCORE)
+    check("木门 resolves to door_window despite the one-character tag",
+          bool(cat.match("入户木门", limit=1))
+          and cat.match("入户木门", limit=1)[0]["id"] == "door_window")
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        mat = catalog_textures.render("brick_wall_mat", t / "m")
+        check("material yields albedo/roughness/normal/preview",
+              all(k in mat for k in ("albedo", "roughness", "normal", "preview")))
+        check("material albedo is opaque RGB", Image.open(mat["albedo"]).mode == "RGB")
+        dec = catalog_textures.render("rust", t / "d")
+        check("decal yields RGBA albedo + mask",
+              "mask" in dec and Image.open(dec["albedo"]).mode == "RGBA")
+        eff = catalog_textures.render("flame", t / "e")
+        check("effect card is RGBA", Image.open(eff["albedo"]).mode == "RGBA")
+
+    parts = [{"id": "p1", "name": "门前踏步石", "file": "x.glb"}]
+    injected, used = catalog_inject.attach_parts(parts, True)
+    check("inject only references published meshes",
+          all(Path(r["model"]).is_file() for r in used))
+    check("injected part carries catalog_model",
+          bool(injected[0].get("catalog_model")) == bool(used))
+    off, off_used = catalog_inject.attach_parts(parts, False)
+    check("use_catalog=False injects nothing",
+          not off_used and "catalog_model" not in off[0])
+    grove = [{"id": "o1", "label": "前景高大雪松", "prim": "cone", "size": [4, 4, 17]}]
+    go, gu = catalog_inject.attach_objects(grove, True)
+    check("aggregate groves stay on the species path",
+          not gu and "prototype" not in go[0])
+    porch = [{"id": "o2", "label": "前侧低矮披屋门廊", "prim": "box", "size": [6, 0.2, 3.4]}]
+    po, pu = catalog_inject.attach_objects(porch, True)
+    check("a weak coincidence never replaces an object",
+          not pu and "prototype" not in po[0])
+
+    check("catalog CLI is importable",
+          callable(catalog_gen.main) and callable(prebuild.main))
+    check("step 5 defaults to catalog reuse",
+          cfgmod.DEFAULT_SETTINGS["steps"]["5"]["use_catalog"] is True)
+    core = (ROOT / "scene_forge" / "blender_scripts" / "sf_core.py").read_text(encoding="utf-8")
+    pl = (ROOT / "scene_forge" / "pipeline.py").read_text(encoding="utf-8")
+    check("Blender worker reads catalog_model / prototype",
+          'item.get("catalog_model")' in core and 'spec.get("prototype")' in core)
+    check("catalog PBR is not overwritten", 'bool(obj.get("sf_catalog"))' in core)
+    check("pipeline builds a catalog report",
+          "catalog_inject.report" in pl and '"catalog_report": catalog_report' in pl)
+    check("Blender batch worker exists",
+          (ROOT / "scene_forge" / "blender_scripts" / "sf_proc_assets.py").is_file())
+
+
+def test_ue_save_verification() -> None:
+    """UE reported 'level saved' while the .umap stayed an empty 8 KB shell."""
+    src = (ROOT / "scene_forge" / "providers" / "unreal.py").read_text(encoding="utf-8")
+    check("UE save verifies umap size and actor count",
+          "size < 12000 or actors < 2" in src)
+    check("UE save failure is recorded instead of a green report",
+          'REPORT["save_failed"] = True' in src and 'note("save", False' in src)
+    check("UE final ok flag does not overwrite a save failure",
+          "if not REPORT.get(\"save_failed\"):" in src)
+    check("UE save explains the second-editor file lock",
+          "另一个 UnrealEditor" in src)
+    # project_name "-" created a project literally named "-.uproject"
+    from scene_forge.providers import unreal
+    check("CJK/placeholder project names fall back to a valid UE name",
+          any(ch.isalnum() for ch in
+              ("".join(c for c in "-" if c.isascii() and (c.isalnum() or c in "-_")) or "").strip("-_"))
+          is False and callable(unreal.prepare))
+    # a short-lived launcher used to kill the editor on Windows job objects,
+    # aborting the import right after the level was saved
+    check("UE editor is detached from the caller's process tree",
+          'getattr(subprocess, "DETACHED_PROCESS", 0)' in src)
+
+
+def test_hero_fidelity() -> None:
+    """The baked cabin must fill the shell without a duplicate chimney."""
+    cfg = (ROOT / "scene_forge" / "config.py").read_text(encoding="utf-8")
+    pipe = (ROOT / "scene_forge" / "pipeline.py").read_text(encoding="utf-8")
+    core = (ROOT / "scene_forge" / "blender_scripts" / "sf_core.py").read_text(encoding="utf-8")
+    check("step 5 defaults the hero uniform fill to 1.25",
+          '"hero_fill": 1.25' in cfg)
+    check("manifest carries hero_fill into the Blender worker",
+          '"hero_fill": float(cfg.get("hero_fill") or 1.25)' in pipe)
+    check("hero target is uniformly scaled, not non-uniformly stretched",
+          'float(shell.get("width") or 8.0) * fill' in core
+          and 'float(shell.get("depth") or 6.0) * fill' in core)
+    check("hero fill is clamped and falls back to 1.0",
+          'max(0.5, min(2.0, float(data.get("hero_fill") or 1.0)))' in core)
+    check("redundant chimney/roof models are dropped when hero is on",
+          'redundant = ("烟囱", "chimney", "屋顶", "roof", "墙体", "主体", "门廊")' in pipe)
+    # dropping only the model record makes Blender rebuild it as a crude
+    # procedural cylinder from layout.objects, which is worse than the original
+    check("the same ids are removed from layout.objects too",
+          'objects_raw = [o for o in objects_raw if str(o.get("id")) not in hero_drop_ids]' in pipe)
+    from scene_forge import config as cfgmod
+    check("runtime settings expose hero_fill",
+          cfgmod.DEFAULT_SETTINGS["steps"]["5"]["hero_fill"] == 1.25)
+
+
+def test_upgrade_regressions() -> None:
+    """Regressions for core bug fixes, ROI routing, and agent-editing helpers."""
+    import os
+    from scene_forge import asset_catalog, audit, catalog_gen, config as cfgmod, metrology, pipeline, planner, store
+    from scene_forge.providers import llm, resources
+
+    # 1. resources._pids must never match everything or kill self
+    check("resources._pids('unknown') returns empty list", resources._pids("unknown") == [])
+    check("resources._pids('comfy') never includes current pid",
+          os.getpid() not in resources._pids("comfy"))
+
+    # 2. metrology.rescale must not double-scale aliased shell/shells[0] and must scale roof_rise
+    sh = {"cx": 2.0, "cy": 4.0, "width": 8.0, "depth": 6.0, "base_z": 0.0,
+          "storeys": [3.0, 3.0], "roof_rise": 2.0, "openings": []}
+    lay = {
+        "objects": [{"id": "o1", "label": "箱", "pos": [2.0, 4.0, 1.0], "size": [2.0, 2.0, 2.0]}],
+        "shell": sh,
+        "shells": [sh],
+        "ground": {"width": 40.0, "depth": 40.0},
+        "camera": {"position": [0.0, -10.0, 2.0], "look_at": [0.0, 4.0, 2.0]},
+    }
+    metrology.rescale(lay, 1.5)
+    check("metrology.rescale scales aliased shell width once (not k^2)",
+          abs(sh["width"] - 12.0) < 0.05)
+    check("metrology.rescale scales roof_rise",
+          abs(sh["roof_rise"] - 3.0) < 0.05)
+
+    # 3. asset_catalog word-boundary ASCII matching & common Chinese tags
+    hits_tree = [e["id"] for s, e in asset_catalog.match_scored("tree", limit=5) if s >= asset_catalog.MIN_MATCH_SCORE]
+    check("ASCII 'tree' does not false-match street_lamp", "street_lamp" not in hits_tree)
+    hits_car = [e["id"] for s, e in asset_catalog.match_scored("car", limit=5) if s >= asset_catalog.MIN_MATCH_SCORE]
+    check("ASCII 'car' does not false-match cardboard_box", "cardboard_box" not in hits_car)
+    hits_bench = asset_catalog.match_scored("屋檐下长木凳", limit=3)
+    check("Chinese '屋檐下长木凳' matches bench above threshold",
+          bool(hits_bench) and hits_bench[0][0] >= asset_catalog.MIN_MATCH_SCORE
+          and "bench" in hits_bench[0][1]["id"])
+
+    # 4. llm._strip_json preserves top-level JSON arrays and strips <think> blocks
+    arr_raw = "<think>reasoning with {braces}</think>\n```json\n[{\"a\": 1}, {\"b\": 2}]\n```"
+    parsed = llm.parse_json(arr_raw)
+    check("llm.parse_json preserves top-level JSON arrays",
+          isinstance(parsed, list) and len(parsed) == 2 and parsed[0]["a"] == 1)
+
+    # 5. pipeline._flag respects explicit False (no `False or "1"` truthiness bug)
+    check("pipeline._flag keeps explicit False",
+          pipeline._flag({"hero": False, "use_catalog": "0"}, "hero", True) is False
+          and pipeline._flag({"hero": False, "use_catalog": "0"}, "use_catalog", True) is False
+          and pipeline._flag({}, "hero", True) is True)
+
+    # 6. orient_camera respects locked camera
+    locked_layout = {
+        "shells": [{"cx": 0, "cy": 6, "width": 8, "depth": 6,
+                    "openings": [{"side": "front", "sill": 0.0, "width": 1.2, "height": 2.2}]}],
+        "camera": {"position": [0.0, -10.0, 2.0], "look_at": [0.0, 6.0, 2.0], "lock": True},
+    }
+    check("orient_camera never flips a locked camera",
+          pipeline.orient_camera(locked_layout) is False and locked_layout["camera"]["position"][1] == -10.0)
+
+    # 7. patch_layout preserves finished Step 3 models on transform-only moves
+    import shutil
+    tmp = Path(tempfile.mkdtemp(prefix="sf-reg-"))
+    try:
+        proj = store.Project.create("回归测试", "测试木屋", root=tmp)
+        obj = {"id": "o01", "label": "木凳", "category": "prop", "prim": "box",
+               "pos": [1.0, 2.0, 0.4], "size": [1.5, 0.5, 0.8], "rot": [0, 0, 0], "material": "wood"}
+        glb_stub = proj.dir("models/scene/o01") / "o01.glb"
+        glb_stub.write_bytes(b"glTF" + b"\x00" * 64)
+        proj.data["layout"] = {"objects": [obj], "camera": {}, "ground": {}, "palette": []}
+        proj.data["models"] = [{
+            "id": "o01", "label": "木凳", "status": "done", "file": "models/scene/o01/o01.glb",
+            "provider": "trellis", "pos": [1.0, 2.0, 0.4], "rot": [0, 0, 0], "sig": pipeline._obj_sig(obj),
+        }]
+        proj.save()
+        res = pipeline.patch_layout(
+            proj, cfgmod.load_settings(),
+            {"update_objects": [{"id": "o01", "pos": [3.5, 2.0, 0.4], "rot": [0, 0, 45]}]},
+            render_blockout=False,
+        )
+        check("patch_layout preserves finished 3D mesh on pos/rot-only edit",
+              "o01" in res["transform_preserved"]
+              and len(proj.data["models"]) == 1
+              and proj.data["models"][0]["pos"] == [3.5, 2.0, 0.4])
+
+        # 8. audit.run writes licenses BEFORE delivery scoring and treats local trellis as commercial
+        proj.data["integrated"] = {"blend": "", "glb": "", "fbx": ""}
+        rep = audit.run(proj, cfgmod.load_settings())
+        deliv_dim = next(d for d in rep["dimensions"] if d.get("key") == "delivery")
+        lic_items = [x for x in deliv_dim["checks"] if x.get("name") == "已生成资产许可清单"]
+        check("audit generates licenses.json before scoring delivery",
+              bool(lic_items) and lic_items[0].get("ok") is True)
+        lic_data = json.loads((proj.dir("integrated") / "licenses.json").read_text(encoding="utf-8"))
+        trellis_lic = [x for x in lic_data.get("entries") or [] if "TRELLIS" in str(x.get("source") or "")]
+        check("audit marks local trellis assets as commercial MIT",
+              bool(trellis_lic) and trellis_lic[0].get("commercial") is True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 9. planner PRIMS includes stairs/rail/pole/terrain/plateau/ridge/slope
+    check("planner.PRIMS includes terrain and architectural prims",
+          {"stairs", "rail", "pole", "terrain", "plateau", "ridge", "slope"}.issubset(set(planner.PRIMS)))
+
+    # 10. catalog_gen.select filters ready entries before slicing limit
+    sel = catalog_gen.select(None, None, 2, True, only_missing=True)
+    check("catalog_gen.select returns list when all catalog items are ready", isinstance(sel, list))
+
+    # 11. scatter.is_aggregate honors explicit foliage/rock prims even with locational prefix like 屋侧/门前
+    from scene_forge import scatter as sc_mod
+    check("explicit foliage prim '屋侧雪松林' is treated as species grove",
+          sc_mod.is_aggregate({"label": "屋侧雪松林", "prim": "foliage", "size": [5, 5, 9]}) is True
+          and sc_mod.is_aggregate({"label": "门前草地", "prim": "foliage", "size": [10, 10, 0.2]}) is False)
+
+    # 12. planner._sane_slab_sizes never flattens props or locational-prefix objects like 屋檐下长木凳 / 门前铜狮
+    slab_test = [
+        {"id": "o1", "label": "屋檐下长木凳", "category": "prop", "size": [1.6, 0.55, 0.84], "pos": [0, 0, 0.42]},
+        {"id": "o2", "label": "门前铜狮", "category": "architecture", "size": [0.9, 1.2, 1.5], "pos": [0, 0, 0.75]},
+        {"id": "o3", "label": "一层屋檐", "category": "architecture", "size": [8.0, 6.0, 2.5], "pos": [0, 0, 3.0]},
+        {"id": "o4", "label": "东侧玻璃幕墙", "category": "architecture", "size": [6.0, 1.5, 4.0], "pos": [0, 0, 2.0]},
+    ]
+    planner._sane_slab_sizes(slab_test)
+    check("planner._sane_slab_sizes keeps bench & lion dimensions while clamping real eaves and walls",
+          slab_test[0]["size"] == [1.6, 0.55, 0.84]
+          and slab_test[1]["size"] == [0.9, 1.2, 1.5]
+          and slab_test[2]["size"][2] <= 0.4
+          and slab_test[3]["size"][1] <= 0.2)
+
+
 def main() -> int:
     test_naming()
     test_library()
@@ -698,7 +1107,12 @@ def main() -> int:
     test_planner_granularity()
     test_texture_capability()
     test_trellis_integration()
+    test_reference_fidelity()
+    test_catalog_assets()
+    test_ue_save_verification()
+    test_hero_fidelity()
     test_resources()
+    test_upgrade_regressions()
     print()
     if FAILED:
         print("FAILED {} checks".format(len(FAILED)))

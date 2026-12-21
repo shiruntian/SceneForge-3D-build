@@ -30,7 +30,7 @@ NATIVE_PRIMS = {"foliage", "terrain", "rock", "plane", "sphere", "cone", "rail",
 # infrastructure is built exactly and never benefits from a sculpted model:
 # a road is a plane with a material, not something you generate in a cloud service
 INFRA_WORDS = (
-    "路", "街", "地面", "地板", "广场", "水面", "水面", "屋顶", "瓦", "顶棚",
+    "路", "街", "地面", "地板", "广场", "水面", "屋顶", "瓦", "顶棚",
     "地基", "台阶", "护栏", "围墙", "墙体", "楼", "建筑", "房", "门廊", "阳台",
 )
 
@@ -75,7 +75,21 @@ def suggest(obj: dict, model: dict | None = None) -> dict | None:
     prim = str(obj.get("prim") or "box")
     shape = model.get("shape") or {}
 
-    # exact geometry and scenery are not "better model" candidates
+    # Objects already satisfied by baked PBR libraries or passing TRELLIS.2 do
+    # not need cloud escalation.
+    prov = str(model.get("provider") or "").lower()
+    if prov in ("catalog", "trellis", "tripo") and not shape.get("thin"):
+        return None
+    if prim in NATIVE_PRIMS:
+        try:
+            from . import asset_presets, scatter
+            if scatter.is_aggregate(obj):
+                kind = "rock" if scatter.prototype_for(obj) == "rock" else "tree"
+                want = scatter.primary_species(label, kind)
+                if asset_presets.lookup(want):
+                    return None
+        except Exception:
+            pass
     if prim in ("plane", "wall") or any(word in label for word in INFRA_WORDS):
         return None
 

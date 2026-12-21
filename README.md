@@ -1,13 +1,80 @@
 # 铸景 SceneForge · 场景铸造台
 
-把一个场景描述，按六个严格步骤铸成能进 Unreal Engine 的资产。
-本地存储、工程分文件夹、每步可暂停继续、每步可单独选模型。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](requirements.txt)
+[![MCP Tools](https://img.shields.io/badge/MCP-26%20Multimodal%20Tools-10B981.svg)](scene_forge/mcp_server.py)
+[![Blender 3.6+](https://img.shields.io/badge/Blender-3.6%2B-F5792A.svg)](scene_forge/blender_scripts/sf_core.py)
+[![Unreal Engine 5](https://img.shields.io/badge/Unreal%20Engine-5.x-0E1128.svg)](scene_forge/providers/unreal.py)
+[![8GB VRAM Tested](https://img.shields.io/badge/GPU-8GB%20VRAM%20Tested-76B900.svg)](#显存调度这台机器只有一块-8-gb-卡)
 
-    python run.py            # 打开 http://127.0.0.1:8770
-    双击 启动.bat            # 同上（Windows 一键启动，自动选 Python 3.12）
+> **Local-first 3D scene & asset pipeline (Blender + TRELLIS.2 / Hunyuan3D / Tripo + Unreal Engine 5) with a zero-dependency multimodal MCP server (26 tools) and Agent Skill — engineered for 8 GB+ GPUs.**
+>
+> 把一句场景描述或一组参考资料，按六个可断点、可微调的严格步骤铸成能直接进 **Blender / Unreal Engine 5** 的 3D 场景与单体资产，并原生开放给 **Antigravity、Claude、Cursor、Codex、Gemini CLI** 等多模态 AI 智能体调用与视觉打磨。
 
-需要 **Python 3.12**（3.13 在本机没有 numpy；Blender 自带解释器不用于跑服务）。
-`启动.bat` 会优先用 `py -3.12`，缺依赖时会明确提示安装命令。
+![SceneForge 实测融合渲染](docs/img/round15_hero.jpg)
+
+---
+
+## 核心特性一览
+
+| 维度 | 能力说明 |
+|---|---|
+| **多模态 MCP（零依赖）** | 纯 Python 实现 26 个 `sf_*` 工具（同时支持 Stdio 与 Streamable HTTP `/mcp`），内联回传压缩 JPEG 预览图，让大模型亲眼审图并逐轮打磨。 |
+| **克制的按需 Skill** | 规则建筑、重复构件与远景走代码/参数化外壳（真实门窗洞口、瓦垄、线脚与顶点色老化）；仅近景可见且代码难还原的雕塑/有机难件才按需调用图生 3D。 |
+| **8 GB 显存实战打磨** | 支持本地 TRELLIS.2（原生烘焙 PBR）、Hunyuan3D 与云端 Tripo；串行本地 GPU 锁 + 进程归属保护（不误杀用户外部服务）+ 192 通用资产库与树种库复用。 |
+| **反返工细粒度编辑** | `v2:` 几何签名让移动/旋转保留已完成 3D 网格；`sf_reference_add` 可为单个对象/零件/Hero 绑定实拍图；`rerender` 模式几秒微调镜头、曝光、时段与天空色。 |
+| **工程化交付闭环** | 8 维 100 分交付体检 + 自动生成 `licenses.json` 商用许可清单 + 一键生成带母材质 PBR、Nanite 与光照后处理的 UE5 关卡。 |
+
+---
+
+## 3 分钟快速开始
+
+### 1. 安装依赖（Python 3.12 + Blender 3.6+）
+```bash
+git clone https://github.com/shiruntian/SceneForge-3D-build.git
+cd SceneForge-3D-build
+pip install -r requirements.txt
+```
+复制 [settings.example.json](settings.example.json) 为 `settings.json` 并填写本机 `blender_exe` 路径（未配置 GPU 服务时也可直接跑通本地程序化建模、白模、融合与导出）。
+
+### 2. 启动本地 Web 工作台（同时暴露 `/mcp`）
+```bash
+python run.py            # 打开 http://127.0.0.1:8770 （MCP HTTP 位于 /mcp）
+# Windows 用户也可直接双击 启动.bat（自动优先选择 py -3.12）
+```
+
+### 3. 运行自检确认就绪
+```bash
+python -m unittest discover -s tests -p "test_*_regression.py" -v
+python tests/check_all.py
+python tests/test_mcp.py
+```
+
+### 4. 相关文档导航
+- 🔌 **插件与多智能体接入教程（Antigravity / Claude / Cursor / Codex / Gemini CLI）**：[docs/插件与多智能体接入安装教程.md](docs/插件与多智能体接入安装教程.md)
+- 🚀 **GitHub 推广、运营与全场景使用方案**：[docs/推广与运营使用方案.md](docs/推广与运营使用方案.md)
+- 🤝 **参与贡献与测试规范**：[CONTRIBUTING.md](CONTRIBUTING.md) · 协议：[MIT License](LICENSE)
+
+---
+
+## 多模态 AI 智能体接入（MCP + 按需 Skill + Antigravity 插件）
+
+除了本地 Web 工作台，SceneForge 原生封装为面向多模态大模型与智能体（Antigravity、Claude Desktop / Code、Cursor、Codex、Gemini CLI 等）的 **零依赖 MCP 服务器** 与 **按需 Skill**：
+
+- **Stdio 模式（本地客户端直连）**：
+  ```
+  py -3.12 -m scene_forge.mcp_server
+  ```
+- **Streamable HTTP 模式（共享/远程接入）**：
+  - 随 `python run.py` 自动挂载在 `http://127.0.0.1:8770/mcp`；
+  - 或独立启动：`py -3.12 -m scene_forge.mcp_server --http --port 8771`。
+- **配置文件模板**：见根目录 [mcp_config.example.json](mcp_config.example.json) 与详细图文步骤 [docs/插件与多智能体接入安装教程.md](docs/插件与多智能体接入安装教程.md)。
+- **内置按需 Skill**：[.agents/skills/sceneforge/SKILL.md](.agents/skills/sceneforge/SKILL.md)（同步可打包为全局 Antigravity 插件 `sceneforge`），遵循清晰的触发边界与执行规范：
+  1. **按需介入、避免过度重型化**：常规几何、规则硬表面、远景与快速预演由宿主直接用代码处理；仅在显式指定铸景、维护已有工程，或近景能看清且代码难以还原的复杂雕刻/有机资产时才调用 SceneForge；
+  2. **多维参考直通建模**：通过 `sf_project_brief` 固化需求规格，用 `sf_reference_add` 导入主图、总平布局图、多视图或单体细节图；绑定 `target_object_id`（含第 3 步对象、第 4 步零件与 `hero`）后直接驱动定制建模并自动防止通用库覆盖；
+  3. **独立异步单体工坊与安全显存调度**：`sf_single_model_build` 支持无工程 ID 异步生成 GLB，由 `sf_job_status` 轮询并内联回传完成预览；本地 3D 生成串行加锁，仅管理本进程拉起的子服务，绝不误杀用户外部服务；
+  4. **多模态智能体直写布局与作用域预检**：通过 `sf_layout_set` / `sf_layout_patch` / `sf_shell_patch` / `sf_camera_set` 精排构图与立面（仅移动/旋转对象时保留已完成 3D 网格），用带作用域参数的 `sf_preflight` 核对来源与成本；
+  5. **秒级视觉打磨与交付验收**：通过 `sf_step5_integrate(mode="rerender")` 几秒微调曝光、太阳角、时段、天空色与机位，交付前用 `sf_step6_deliver(action="audit")` 做 100 分体检与许可核对。
 
 ---
 

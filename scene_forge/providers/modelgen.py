@@ -13,6 +13,7 @@ from __future__ import annotations
 import subprocess
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -24,7 +25,7 @@ from pathlib import Path
 
 import requests
 
-from .. import config, library, png as pngmod
+from .. import config, library, png as pngmod, quality
 from . import blender as blender_mod
 from . import imagegen, resources
 
@@ -55,7 +56,8 @@ def provider_ready(settings: dict, provider: str) -> tuple[bool, str]:
         except Exception:
             return False, "Hunyuan3D 服务未启动（端口 8081）"
     if provider == "tripo":
-        key = (settings["env"].get("tripo_key") or "").strip()
+        key = (settings["env"].get("tripo_key")
+               or (settings.get("providers", {}).get("tripo") or {}).get("api_key") or "").strip()
         if not key:
             return False, "未填写 Tripo API Key"
         return True, ""
@@ -78,16 +80,25 @@ def english_asset(spec: dict, settings: dict | None = None, log=lambda m: None) 
     picture'. Translate the asset once and cache it."""
     label = str(spec.get("name") or spec.get("label") or "object")
     detail = str(spec.get("detail") or spec.get("prompt") or "")
+    # Already pure ASCII English (e.g. from presets or an external multimodal agent): skip LLM
+    if label.isascii() and detail.isascii():
+        return label, detail
     key = label + "|" + detail
     if key in _ASSET_CACHE:
         return _ASSET_CACHE[key]
     name_en, detail_en = label, detail
+    translated = False
     if settings:
         try:
-            from .llm import make_client
+            from .llm import make_client, parse_json
 
-            cfg = dict(settings["steps"].get("2") or {})
-            cfg["provider"] = "openai_chat"
+            providers = settings.get("providers") or {}
+            if (providers.get("openai_chat") or {}).get("api_key"):
+                cfg = {"provider": "openai_chat", "model": (providers.get("openai_chat") or {}).get("model") or ""}
+            elif (providers.get("vision") or {}).get("api_key"):
+                cfg = {"provider": "vision", "model": (providers.get("vision") or {}).get("model") or ""}
+            else:
+                cfg = {"provider": "ollama", "model": (providers.get("ollama") or {}).get("model") or ""}
             client = make_client(settings, cfg)
             raw = client.chat(
                 "You turn Chinese game-asset descriptions into short English prompts for a 3D asset. "
@@ -95,21 +106,27 @@ def english_asset(spec: dict, settings: dict | None = None, log=lambda m: None) 
                 f"名称：{label}\n细节：{detail or '（无）'}",
                 json_mode=True,
             )
-            data = json.loads(raw) if raw else {}
-            name_en = str(data.get("name") or label).strip() or label
-            detail_en = str(data.get("detail") or detail).strip()
+            data = parse_json(raw) if raw else {}
+            if isinstance(data, dict) and data.get("name"):
+                name_en = str(data.get("name") or label).strip() or label
+                detail_en = str(data.get("detail") or detail).strip()
+                translated = True
         except Exception as exc:  # noqa: BLE001
             log(f"资产名翻译失败（{str(exc)[:60]}），沿用中文名")
-    _ASSET_CACHE[key] = (name_en, detail_en)
+    # Never poison cache with an untranslated Chinese fallback after a transient error
+    if translated:
+        _ASSET_CACHE[key] = (name_en, detail_en)
     return name_en, detail_en
 
 
 def reference_prompt(spec: dict, settings: dict | None = None, log=lambda m: None) -> str:
     name_en, detail_en = english_asset(spec, settings, log)
+    # Keep natural PBR surface color & materials (never "matte clay render",
+    # which strips color before TRELLIS.2/Tripo bakes PBR albedo!)
     return (
         f"a single 3D game asset of {name_en}, {detail_en}, one isolated object standing alone, "
-        f"full object in frame, three-quarter view, matte clay render, plain light grey background, "
-        f"soft studio light, high detail, no frame, no background scene, no text"
+        f"full object in frame, three-quarter view, realistic PBR materials and natural colors, "
+        f"plain light grey studio background, soft even lighting, high detail, no frame, no background scene, no text"
     )
 
 
@@ -123,11 +140,13 @@ def stop_hunyuan(settings: dict, log=lambda m: None) -> None:
 def ensure_hunyuan(settings: dict, log=lambda m: None) -> bool:
     """Start the local Hunyuan3D api_server when it is not answering. A new
     project should not require the user to launch it by hand."""
-    import subprocess
-    import sys
+    from urllib.parse import urlparse
 
     env = settings.get("env") or {}
     url = (env.get("hunyuan_url") or "http://127.0.0.1:8081").rstrip("/")
+    address = urlparse(url)
+    if address.hostname not in ("localhost", "127.0.0.1"):
+        return False
     root = (env.get("hunyuan_dir") or "").strip()
     if not root:
         return False
@@ -148,17 +167,22 @@ def ensure_hunyuan(settings: dict, log=lambda m: None) -> bool:
         }
     )
     try:
-        log("Hunyuan3D 未启动，正在自动拉起（加载权重约 40-90 秒）…")
-        subprocess.Popen(
-            [str(python), "-s", str(script), "--host", "127.0.0.1", "--port", "8081",
-             "--model_path", "tencent/Hunyuan3D-2.1", "--subfolder", "hunyuan3d-dit-v2-1",
-             "--low_vram_mode"],
-            cwd=str(base / "Hunyuan3D-2.1"),
-            env=child_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
-        )
+        with resources.launch_lock():
+            if not resources.managed_pid("hunyuan") and not resources._pids("hunyuan"):
+                log("Hunyuan3D 未启动，正在自动拉起（加载权重约 40-90 秒）…")
+                proc = subprocess.Popen(
+                    [str(python), "-s", str(script), "--host", "127.0.0.1", "--port", str(address.port or 8081),
+                     "--model_path", "tencent/Hunyuan3D-2.1", "--subfolder", "hunyuan3d-dit-v2-1",
+                     "--low_vram_mode"],
+                    cwd=str(base / "Hunyuan3D-2.1"),
+                    env=child_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+                resources.register("hunyuan", proc)
+            else:
+                log("已有 Hunyuan3D 进程，等待就绪")
     except Exception as exc:  # noqa: BLE001
         log(f"拉起 Hunyuan3D 失败：{str(exc)[:120]}")
         return False
@@ -181,6 +205,8 @@ def free_comfy(settings: dict, log=lambda m: None) -> None:
     The URL key used to be read as "comfyui_url", which nothing ever writes, so
     a custom port silently released nothing.
     """
+    if not resources.managed_pid("comfy"):
+        return
     env = settings.get("env") or {}
     base = (env.get("comfy_url") or env.get("comfyui_url") or "http://127.0.0.1:8188").rstrip("/")
     try:
@@ -191,14 +217,43 @@ def free_comfy(settings: dict, log=lambda m: None) -> None:
     resources.wait_free(6000, timeout=25, log=log)
 
 
-def generate_reference(settings: dict, spec: dict, out_path: Path, log=lambda m: None) -> dict:
+def _prompt_key(spec: dict) -> str:
+    fields = ("name", "label", "detail", "prompt", "palette", "material")
+    payload = {k: spec.get(k) or None for k in fields}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def reference_cached(spec: dict, path: Path) -> bool:
+    """An object ID may be reused for a completely different prompt."""
+    try:
+        return (path.is_file() and path.stat().st_size > 0
+                and path.with_suffix(".prompt").read_text(encoding="utf-8") == _prompt_key(spec))
+    except OSError:
+        return False
+
+
+def generate_reference(settings: dict, spec: dict, out_path: Path, log=lambda m: None,
+                       force: bool = False) -> dict:
     """Render an isolated object reference image so image-to-3D has something to chew on."""
-    if out_path.is_file() and out_path.stat().st_size > 4096:
-        return {"provider": "cached", "path": str(out_path), "prompt": reference_prompt(spec)}
-    provider = "procedural_image"
+    out_path = Path(out_path)
+    if not force and reference_cached(spec, out_path):
+        return {"provider": "cached", "path": str(out_path)}
+    provider = ""
     ok, _why = imagegen.comfy_available(settings)
     if ok:
         provider = "comfyui"
+    else:
+        # Try bringing ComfyUI up on-demand, or fall back to configured OpenAI image API.
+        # Never feed synthetic procedural noise gradients to a 3D AI generator!
+        ok_boot, _ = imagegen.ensure_comfy(settings, log=log, timeout=600)
+        if ok_boot:
+            provider = "comfyui"
+        else:
+            oi_ok, _ = imagegen.provider_ready(settings, "openai_image")
+            if oi_ok and (settings.get("providers", {}).get("openai_image") or {}).get("api_key"):
+                provider = "openai_image"
+    if not provider:
+        return {"provider": "none", "path": "", "error": "没有可用的参考图生成服务（ComfyUI/图像 API 不可用）"}
     step_cfg = {
         "model": settings["providers"].get("comfyui", {}).get("checkpoint") or "sd_xl_base_1.0.safetensors",
         "steps": 22,
@@ -206,24 +261,7 @@ def generate_reference(settings: dict, spec: dict, out_path: Path, log=lambda m:
     }
     prompt = reference_prompt(spec, settings, log)
     seed = pngmod.seed_of(spec.get("id"), spec.get("name") or spec.get("label")) % (2**31)
-    try:
-        result = imagegen.generate(
-            settings,
-            provider,
-            step_cfg,
-            prompt=prompt,
-            negative=REFERENCE_NEGATIVE,
-            dims=(768, 768),
-            seed=seed,
-            offset=0.0,
-            palette=[c for c in (spec.get("palette") or [])],
-            out_path=out_path,
-            on_note=log,
-        )
-        result["prompt"] = prompt
-        return result
-    except Exception as exc:  # noqa: BLE001
-        log(f"参考图生成失败，重试一次：{str(exc)[:100]}")
+    for attempt in range(2):
         try:
             result = imagegen.generate(
                 settings,
@@ -232,20 +270,26 @@ def generate_reference(settings: dict, spec: dict, out_path: Path, log=lambda m:
                 prompt=prompt,
                 negative=REFERENCE_NEGATIVE,
                 dims=(768, 768),
-                seed=seed + 1,
+                seed=seed + attempt,
                 offset=0.0,
                 palette=[c for c in (spec.get("palette") or [])],
                 out_path=out_path,
                 on_note=log,
             )
-            result["prompt"] = prompt
-            return result
-        except Exception as exc2:  # noqa: BLE001
-            log(f"参考图仍然失败：{str(exc2)[:120]}")
-            return {"provider": "none", "path": "", "error": str(exc2)[:200]}
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 0:
+                log(f"参考图生成失败，重试一次：{str(exc)[:100]}")
+                continue
+            log(f"参考图仍然失败：{str(exc)[:120]}")
+            return {"provider": "none", "path": "", "error": str(exc)[:200]}
+        if result.get("path") and out_path.is_file():
+            out_path.with_suffix(".prompt").write_text(_prompt_key(spec), encoding="utf-8")
+        result["prompt"] = prompt
+        return result
 
 
-def prepare_references(settings: dict, specs: list[dict], refs_dir: Path, log=lambda m: None) -> dict:
+def prepare_references(settings: dict, specs: list[dict], refs_dir: Path, log=lambda m: None,
+                       keep_comfy: bool = False) -> dict:
     """Batch the *image* half of image-to-3D, before any 3D model is loaded.
 
     On an 8 GB card ComfyUI and Hunyuan3D cannot be resident together, so
@@ -258,7 +302,7 @@ def prepare_references(settings: dict, specs: list[dict], refs_dir: Path, log=la
     for spec in specs:
         oid = str(spec.get("id") or "obj")
         target = refs_dir / f"{oid}_ref.png"
-        if not (target.is_file() and target.stat().st_size > 4096):
+        if not reference_cached(spec, target):
             todo.append((spec, target))
     if not todo:
         return {"total": len(specs), "generated": 0, "cached": len(specs), "failed": []}
@@ -267,8 +311,7 @@ def prepare_references(settings: dict, specs: list[dict], refs_dir: Path, log=la
     if not ok:
         log(f"ComfyUI 不可用（{why}），参考图阶段跳过")
         return {"total": len(specs), "generated": 0, "cached": len(specs) - len(todo), "failed": [s.get("id") for s, _ in todo]}
-    imagegen.wait_comfy(settings, timeout=240)
-    imagegen.clear_queue(settings)
+    imagegen.wait_comfy(settings, timeout=1200)
     made, failed = 0, []
     for spec, target in todo:
         try:
@@ -280,7 +323,8 @@ def prepare_references(settings: dict, specs: list[dict], refs_dir: Path, log=la
         except Exception as exc:  # noqa: BLE001
             log(f"{spec.get('label') or spec.get('id')} 参考图失败：{str(exc)[:90]}")
             failed.append(spec.get("id"))
-    free_comfy(settings, log)
+    if not keep_comfy:
+        free_comfy(settings, log)
     return {"total": len(specs), "generated": made, "cached": len(specs) - len(todo), "failed": failed}
 
 
@@ -325,9 +369,9 @@ def crop_reference(image_path: str, box, out_path: Path, size: int = 768) -> dic
 
         x0, y0, x1, y1 = [int(v) for v in box]
         img = Image.open(image_path).convert("RGB")
-        x0 = max(0, min(img.width - 1, x0))
+        x0 = max(0, min(img.width - 8, x0))
         x1 = max(x0 + 8, min(img.width, x1))
-        y0 = max(0, min(img.height - 1, y0))
+        y0 = max(0, min(img.height - 8, y0))
         y1 = max(y0 + 8, min(img.height, y1))
         crop = img.crop((x0, y0, x1, y1))
         side = max(crop.width, crop.height)
@@ -468,7 +512,7 @@ def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
             "remove_background": True,
             "texture": want_texture,
             "face_count": int(spec.get("faces") or cfg.get("faces") or 30000),
-            "seed": int(pngmod.seed_of(spec.get("id"), "hy") % (2**31 - 1)),
+            "seed": int(spec["seed"]) if spec.get("seed") is not None else pngmod.seed_of(spec.get("id"), "hy") % (2**31 - 1),
             "num_inference_steps": int(cfg.get("steps") or 6),
             "guidance_scale": float(cfg.get("guidance") or 5.0),
             "octree_resolution": int(cfg.get("octree") or 192),
@@ -496,22 +540,36 @@ def _hunyuan_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
 def _tripo_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, log) -> dict:
     from ..providers.llm import LLMError  # local import keeps module graph small
 
-    key = (settings["env"].get("tripo_key") or "").strip()
-    base = (settings["providers"].get("tripo", {}).get("base_url") or "https://api.tripo3d.ai/v2/openapi").rstrip("/")
+    tripo_cfg = settings.get("providers", {}).get("tripo") or {}
+    key = (settings["env"].get("tripo_key") or tripo_cfg.get("api_key") or "").strip()
+    base = (tripo_cfg.get("base_url") or "https://api.tripo3d.ai/v2/openapi").rstrip("/")
     headers = {"Authorization": "Bearer " + key}
+    ext = Path(ref_path).suffix.lstrip(".").lower() or "png"
+    mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
     log("Tripo: 上传参考图…")
     with open(ref_path, "rb") as fh:
-        up = requests.post(base + "/upload", headers=headers, files={"file": (os.path.basename(ref_path), fh, "image/png")}, timeout=180)
+        up = requests.post(base + "/upload", headers=headers, files={"file": (os.path.basename(ref_path), fh, mime)}, timeout=180)
     if up.status_code >= 400:
         raise LLMError(f"Tripo 上传失败 {up.status_code}: {up.text[:200]}")
     token = (up.json().get("data") or {}).get("image_token")
     if not token:
         raise LLMError("Tripo 未返回 image_token")
     log("Tripo: 创建图生模型任务…")
+    task_body: dict = {
+        "type": "image_to_model",
+        "file": {"type": "jpg" if ext == "jpeg" else ext, "file_token": token},
+        "pbr": True,
+    }
+    if tripo_cfg.get("model_version"):
+        task_body["model_version"] = str(tripo_cfg["model_version"])
+    if spec.get("seed") is not None:
+        task_body["model_seed"] = int(spec["seed"])
+    if spec.get("faces"):
+        task_body["face_limit"] = int(spec["faces"])
     task = requests.post(
         base + "/task",
         headers={**headers, "Content-Type": "application/json"},
-        json={"type": "image_to_model", "file": {"type": "png", "file_id": token}, "model_version": "v2.5"},
+        json=task_body,
         timeout=120,
     )
     if task.status_code >= 400:
@@ -520,8 +578,19 @@ def _tripo_generate(settings: dict, ref_path: str, spec: dict, out_path: Path, l
     if not tid:
         raise LLMError("Tripo 未返回 task_id")
     deadline = time.time() + 900
+    poll_errors = 0
     while time.time() < deadline:
-        st = requests.get(base + f"/task/{tid}", headers=headers, timeout=60).json()
+        try:
+            resp = requests.get(base + f"/task/{tid}", headers=headers, timeout=60)
+            resp.raise_for_status()
+            st = resp.json()
+            poll_errors = 0
+        except Exception as exc:  # noqa: BLE001
+            poll_errors += 1
+            if poll_errors >= 5:
+                raise LLMError(f"Tripo 轮询中断：{str(exc)[:160]}")
+            time.sleep(4)
+            continue
         data = st.get("data") or {}
         status = (data.get("status") or "").lower()
         if status in ("success", "succeeded"):
@@ -554,12 +623,15 @@ TRELLIS_WEIGHTS = {
 }
 
 
-def trellis_ready(settings: dict) -> tuple[bool, str]:
-    """ComfyUI online plus all five native TRELLIS.2 weights present."""
+_OBJ_INFO_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def trellis_installed(settings: dict) -> tuple[bool, str]:
+    """Check on-disk prerequisites without starting ComfyUI."""
     env = settings.get("env") or {}
-    url = (env.get("comfy_url") or "http://127.0.0.1:8188").rstrip("/")
-    root = Path(str(env.get("comfy_dir") or ""))
-    if not root.is_dir():
+    comfy_dir = str(env.get("comfy_dir") or "").strip()
+    root = Path(comfy_dir) if comfy_dir else None
+    if not root or not root.is_dir():
         return False, "未配置 ComfyUI 目录"
     missing = []
     for rel, size in TRELLIS_WEIGHTS.items():
@@ -571,9 +643,19 @@ def trellis_ready(settings: dict) -> tuple[bool, str]:
     tpl = _trellis_template(settings)
     if not tpl.is_file():
         return False, "缺少工作流模板 " + tpl.name
+    return True, ""
+
+
+def trellis_ready(settings: dict) -> tuple[bool, str]:
+    """ComfyUI online plus all five native TRELLIS.2 weights present."""
+    installed, reason = trellis_installed(settings)
+    if not installed:
+        return False, reason
+    env = settings.get("env") or {}
+    url = (env.get("comfy_url") or "http://127.0.0.1:8188").rstrip("/")
     try:
         r = requests.get(url + "/system_stats", timeout=6)
-        if r.status_code >= 500:
+        if r.status_code != 200:
             return False, f"ComfyUI 返回 {r.status_code}"
     except Exception:  # noqa: BLE001
         return False, "ComfyUI 未启动（端口 8188）"
@@ -606,8 +688,9 @@ def _trellis_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
     if not ok:
         raise RuntimeError("TRELLIS.2 不可用：" + why)
 
+    import uuid as _uuid
     oid = re.sub(r"[^A-Za-z0-9_]", "", str(spec.get("id") or "asset"))[:24] or "asset"
-    stamp = str(int(time.time()))
+    stamp = f"{int(time.time())}_{_uuid.uuid4().hex[:6]}"
     image_name = f"sf_t2_{oid}_{stamp}.png"
     input_dir = root / "input"
     input_dir.mkdir(parents=True, exist_ok=True)
@@ -617,23 +700,33 @@ def _trellis_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
     prefix = "3d/" + stem
     crop = int(cfg.get("crop") or 512)
     preview = int(cfg.get("preview") or 512)
+    ui = json.loads(_trellis_template(settings).read_text(encoding="utf-8"))
+    node_ids = {str(n.get("id")) for n in ui.get("nodes", [])}
+    target_faces = int((overrides or {}).get("faces") or spec.get("faces") or cfg.get("faces") or 80000)
     tune = {
         # Prefer class_type keys: they survive a ComfyUI template node-id
         # reshuffle. PrimitiveInt appears twice in the template, so that one
         # has to stay pinned to its id.
         "LoadImage": {"image": image_name},
         "ImageCropToMask": {"width": crop, "height": crop},
-        "Trellis2UpsampleStage": {"target_resolution": max(1024, int(cfg.get("target_resolution") or 1024))},
+        "Trellis2UpsampleStage": {"target_resolution": max(512, int(cfg.get("target_resolution") or 1024))},
         "288": {"value": max(64, int(cfg.get("atlas") or 1024))},
         "RemeshMesh": {"resolution": max(32, int(cfg.get("remesh") or 256)),
                        "precluster_max_verts": 2000000},
-        "DecimateMesh": {"target_face_count": max(1000, int(cfg.get("faces") or 80000))},
+        "DecimateMesh": {"target_face_count": max(1000, target_faces)},
         "BakeNormalMapFromMesh": {"resolution": max(64, int(cfg.get("normal_map") or 1024))},
         "BakeAmbientOcclusion": {"resolution": max(64, int(cfg.get("ao") or 512)), "samples": 32},
         "Save3DAdvanced": {"filename_prefix": prefix, "width": preview, "height": preview},
     }
-    ui = json.loads(_trellis_template(settings).read_text(encoding="utf-8"))
-    object_info = requests.get(url + "/object_info", timeout=90).json()
+    # Forward retry seed into TRELLIS.2's Int: Seed node (429) when present
+    if spec.get("seed") is not None and "429" in node_ids:
+        tune["429"] = {"value": int(spec["seed"]) % (2**31 - 1)}
+    cached_oi = _OBJ_INFO_CACHE.get(url)
+    if cached_oi and (time.time() - cached_oi[0]) < 300:
+        object_info = cached_oi[1]
+    else:
+        object_info = requests.get(url + "/object_info", timeout=90).json()
+        _OBJ_INFO_CACHE[url] = (time.time(), object_info)
     prompt = ui_workflow_to_prompt(ui, object_info, tune, strict_overrides=True)
 
     log("TRELLIS.2 生成中（4 次采样 + 网格烘焙，8 GB 卡约 5-20 分钟）…")
@@ -644,13 +737,20 @@ def _trellis_generate(settings: dict, ref_path: str, spec: dict, out_path: Path,
     if not pid:
         raise RuntimeError("ComfyUI 未返回 prompt_id")
 
-    deadline = time.time() + int(cfg.get("timeout") or 5400)
+    deadline = time.time() + int(cfg.get("timeout") or 14400)
     errors: list[str] = []
+    conn_errors = 0
     while time.time() < deadline:
         time.sleep(8)
         try:
-            rec = (requests.get(url + "/history/" + pid, timeout=30).json() or {}).get(pid) or {}
-        except Exception:  # noqa: BLE001
+            resp = requests.get(url + "/history/" + pid, timeout=30)
+            resp.raise_for_status()
+            rec = (resp.json() or {}).get(pid) or {}
+            conn_errors = 0
+        except Exception as exc:  # noqa: BLE001
+            conn_errors += 1
+            if conn_errors >= 8:
+                raise RuntimeError(f"TRELLIS.2 轮询中断（ComfyUI 可能已崩溃）：{str(exc)[:140]}")
             continue
         status = rec.get("status") or {}
         for msg in status.get("messages") or []:
@@ -696,6 +796,59 @@ def build_procedural(settings: dict, spec: dict, kind: str, out_dir: Path, textu
     return result
 
 
+def is_flat_asset(spec: dict) -> bool:
+    """Judge proportions, not world units. A 10 cm figurine is still solid."""
+    return spec.get("prim") == "plane" or bool(quality.shape_report(spec.get("size")).get("thin"))
+
+
+def asset_key(settings: dict, used: str, spec: dict, kind: str, faces: int, use_texture: bool,
+              use_pipeline: bool, overrides: dict | None = None, use_library: bool = True,
+              ref_image: str | None = None) -> str:
+    """Shared by reference batching and final generation, before touching GPU services."""
+    if used in ("hunyuan", "tripo", "trellis"):
+        explicit = str(ref_image or spec.get("ref_image") or "").strip()
+        if explicit and (not Path(explicit).is_file() or not Path(explicit).stat().st_size):
+            raise ValueError(f"指定参考图不存在或为空：{explicit}")
+        if not use_library or not library.enabled(settings):
+            return ""
+        cfg = {**(settings.get("providers", {}).get(used) or {}), **(overrides or {})}
+        keys = {
+            "trellis": ("template", "crop", "target_resolution", "atlas", "remesh", "normal_map", "ao"),
+            "hunyuan": ("steps", "octree", "chunks", "guidance", "texture", "texture_mode"),
+            "tripo": ("model_version",),
+        }[used]
+        options = {
+            "provider": used, "faces": int((overrides or {}).get("faces") or faces),
+            "use_texture": bool(use_texture), "use_pipeline": bool(use_pipeline and used != "trellis"),
+            "tuning": {k: cfg.get(k) for k in keys},
+            "prompt_key": _prompt_key(spec), "seed": spec.get("seed"),
+            "exact_size": [float(v) for v in (spec.get("size") or [])],
+        }
+        if explicit:
+            digest = hashlib.sha256()
+            with Path(explicit).open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            options["reference"] = digest.hexdigest()
+        fingerprint = library.fingerprint(kind, spec, options)
+        return fingerprint
+    return ""
+
+
+def needs_generation(settings: dict, provider: str, spec: dict, kind: str, **options) -> bool:
+    """Skip preheating, reference generation and service switches for cache hits."""
+    if provider not in ("hunyuan", "tripo", "trellis") or is_flat_asset(spec):
+        return False
+    key = asset_key(settings, provider, spec, kind, **options)
+    if key and library.lookup(settings, kind, key):
+        return False
+    if provider == "trellis":
+        return trellis_installed(settings)[0]
+    if provider == "tripo":
+        return provider_ready(settings, provider)[0]
+    return True
+
+
 def generate(
     settings: dict,
     provider: str,
@@ -709,9 +862,21 @@ def generate(
     log=lambda m: None,
     overrides: dict | None = None,
     use_library: bool = True,
+    strict: bool | None = None,
+    ref_image: str | None = None,
 ) -> dict:
-    """Produce <id>.glb + <id>.png inside out_dir. Falls back to procedural."""
+    """Produce <id>.glb + <id>.png inside out_dir. Falls back to procedural.
+
+    ``strict`` (or ``overrides["strict_assets"]``) turns the two silent
+    downgrades below into hard errors: a scene must never be shipped with a
+    cone where the brief asked for a chalet.  The caller decides how to
+    recover; this function will not pretend the asset was built.
+    """
     provider = provider or "procedural"
+    if strict is None:
+        strict = bool((overrides or {}).get("strict_assets"))
+    else:
+        strict = bool(strict) or bool((overrides or {}).get("strict_assets"))
     out_dir.mkdir(parents=True, exist_ok=True)
     oid = spec.get("id") or "obj"
     preview_path = out_dir / f"{oid}.jpg"
@@ -720,42 +885,22 @@ def generate(
     notes: list[str] = []
     used = provider
 
-    ready, why = provider_ready(settings, provider)
-    if not ready and provider == "hunyuan":
-        ensure_hunyuan(settings, log)
-        ready, why = provider_ready(settings, provider)
-    if not ready and provider == "trellis":
-        # TRELLIS.2 lives inside ComfyUI, so the service itself is the model.
-        # Bringing it up here means a cold boot still succeeds instead of
-        # silently falling back to a placeholder mesh.
-        imagegen.ensure_comfy(settings, log, timeout=240)
-        ready, why = provider_ready(settings, provider)
-    if not ready:
-        notes.append(f"{PROVIDER_LABELS.get(provider, provider)} 不可用（{why}），已回退本地程序化建模")
-        used = "procedural"
+    def give_up(reason: str) -> None:
+        """Downgrade to procedural, or refuse to if the caller demanded strict."""
+        if strict:
+            raise RuntimeError(reason + "；严格模式已阻止写入程序化占位模型")
+        notes.append(reason + "，已回退本地程序化建模")
 
     # flat or paper-thin things (roads, signs, decals) come out as broken slabs
-    size = [float(v) for v in (spec.get("size") or [1, 1, 1])]
-    thin = min(size) < 0.35 or (spec.get("prim") == "plane")
-    if thin and used in ("hunyuan", "tripo", "trellis"):
-        notes.append(f"{PROVIDER_LABELS.get(used, used)} 不适合平面/薄片，改用程序化几何")
+    if used in ("hunyuan", "tripo", "trellis") and is_flat_asset(spec):
+        give_up(f"{PROVIDER_LABELS.get(used, used)} 不适合平面/薄片")
         used = "procedural"
 
     # ---- asset library: never pay the GPU twice for the same asset spec -----
-    fingerprint = ""
-    if used in ("hunyuan", "tripo", "trellis") and use_library and library.enabled(settings):
-        # TRELLIS.2 costs 5-20 minutes per asset on an 8 GB card: caching is
-        # not an optimisation here, it is the difference between a usable
-        # pipeline and re-running the whole job for every scene.
-        t2 = settings.get("providers", {}).get("trellis") or {}
-        texture_cfg = {"provider": used, "faces": int(faces), "texture": bool(use_texture)}
-        if used == "trellis":
-            texture_cfg.update({k: t2.get(k) for k in
-                                ("target_resolution", "atlas", "remesh", "normal_map", "ao", "faces")})
-        else:
-            texture_cfg["texture_mode"] = str(
-                (settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto")
-        fingerprint = library.fingerprint(kind, spec, {**texture_cfg, **(overrides or {})})
+    spec = {**spec, "faces": int((overrides or {}).get("faces") or faces)}
+    fingerprint = asset_key(settings, used, spec, kind, faces, use_texture, use_pipeline,
+                            overrides, use_library, ref_image)
+    if fingerprint:
         adopted = library.adopt(settings, kind, fingerprint, out_dir / f"{oid}.glb", preview_path)
         if adopted:
             meta = adopted.get("meta") or {}
@@ -765,20 +910,39 @@ def generate(
                 "provider": "library",
                 "source": meta.get("provider"),
                 "glb": str(out_dir / f"{oid}.glb"),
-                "preview": str(preview_path) if preview_path.is_file() else "",
+                "preview": str(preview_path) if adopted.get("preview") and preview_path.is_file() else "",
                 "faces": meta.get("faces"),
                 "verts": meta.get("verts"),
+                "dims": meta.get("dims"),
                 "fingerprint": fingerprint,
                 "notes": [f"复用资产库（原生成器 {meta.get('provider') or '未知'}）"],
             }
 
+    if used != "procedural":
+        ready, why = provider_ready(settings, used)
+        if not ready and used == "hunyuan":
+            ensure_hunyuan(settings, log)
+            ready, why = provider_ready(settings, used)
+        if not ready and used == "trellis" and trellis_installed(settings)[0]:
+            # A cold boot can take several minutes. Missing weights cannot be fixed by booting.
+            imagegen.ensure_comfy(settings, log, timeout=1800)
+            ready, why = provider_ready(settings, used)
+        if not ready:
+            give_up(f"{PROVIDER_LABELS.get(used, used)} 不可用（{why}）")
+            used = "procedural"
+
     raw_mesh = ""
     textured = False
+    ref: dict = {}
     if used in ("hunyuan", "tripo", "trellis"):
-        ref_dir = out_dir.parent / "refs"
-        ref_dir.mkdir(parents=True, exist_ok=True)
-        ref = generate_reference(settings, {**spec, "palette": spec.get("palette") or []},
-                                 ref_dir / f"{oid}_ref.png", log=log)
+        explicit_ref = str(ref_image or spec.get("ref_image") or "").strip()
+        if explicit_ref:
+            ref = {"provider": "cached", "path": explicit_ref}
+        else:
+            ref_dir = out_dir.parent / "refs"
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            ref = generate_reference(settings, {**spec, "palette": spec.get("palette") or []},
+                                     ref_dir / f"{oid}_ref.png", log=log)
         # Hunyuan3D is a SEPARATE process that needs the whole 8 GB, so the
         # SDXL reference model must be unloaded first. TRELLIS.2 runs INSIDE
         # ComfyUI: unloading its models here would just force a 9 GB reload,
@@ -786,7 +950,7 @@ def generate(
         if ref.get("provider") != "cached" and used == "hunyuan":
             free_comfy(settings, log)
         if not ref.get("path"):
-            notes.append("参考图生成失败，已回退本地程序化建模")
+            give_up("参考图生成失败")
             used = "procedural"
         else:
             try:
@@ -804,7 +968,7 @@ def generate(
                 elif res.get("texture_requested") and not textured:
                     notes.append("3D 服务返回了无纹理网格，已用参考色 + PBR 材质补色（没有做正面投影）")
             except Exception as exc:  # noqa: BLE001
-                notes.append(f"{PROVIDER_LABELS.get(used, used)} 生成失败（{str(exc)[:110]}），已回退本地程序化建模")
+                give_up(f"{PROVIDER_LABELS.get(used, used)} 生成失败（{str(exc)[:110]}）")
                 used = "procedural"
 
     if raw_mesh:
@@ -827,8 +991,7 @@ def generate(
             # against this exact topology. Tell Blender to keep the mesh
             # verbatim: welding UV seams or decimating again would invalidate
             # the normal/AO maps and re-introduce the texture mismatch.
-            spec = {**spec, "faces": max(int(spec.get("faces") or 0), 30000),
-                    "sf_preserve_mesh": True}
+            spec = {**spec, "sf_preserve_mesh": True}
         mode = str((settings.get("providers", {}).get("hunyuan") or {}).get("texture_mode") or "auto").lower()
         if not use_texture:
             mode = "material"
@@ -875,15 +1038,16 @@ def generate(
                         "material": spec.get("material"),
                         "faces": result.get("faces"),
                         "verts": result.get("verts"),
+                        "dims": result.get("dims"),
                         "detail": spec.get("detail"),
                     },
                 )
             return result
         except Exception as exc:  # noqa: BLE001
-            notes.append("导入生成网格失败（" + str(exc)[:90] + "），回退本地程序化建模")
+            give_up("导入生成网格失败（" + str(exc)[:90] + "）")
             used = "procedural"
 
-    spec_local = {**spec, "id": oid}
+    spec_local = {**spec, "id": oid, "use_texture": bool(use_texture)}
     result = build_procedural(settings, spec_local, kind, out_dir, texture_dir, preview_path, log=log)
     result.update({"provider": "procedural", "notes": notes, "preview": str(preview_path)})
     return result
@@ -916,6 +1080,7 @@ def import_external(settings: dict, out_dir: Path, obj: dict, data: bytes, filen
         "material": obj.get("material") or "stone",
         "surface": obj.get("surface") or "trim",
         "faces": 40000,
+        "sf_preserve_mesh": True,
         "ref_image": str(obj.get("ref_image") or ""),
     }
     spec_path = out_dir / (oid + "_spec.json")

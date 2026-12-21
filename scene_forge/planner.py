@@ -16,7 +16,10 @@ from typing import Any
 from . import components, png as pngmod, scatter
 from .providers import llm
 
-PRIMS = {"box", "cylinder", "cone", "sphere", "arch", "wall", "blob", "plane", "rock", "foliage"}
+PRIMS = {
+    "box", "cylinder", "cone", "sphere", "arch", "wall", "blob", "plane",
+    "rock", "foliage", "stairs", "rail", "pole", "terrain", "plateau", "ridge", "slope",
+}
 MATERIALS = {"stone", "moss", "wood", "metal", "plaster", "sand", "foliage", "tile", "glass"}
 
 LAYOUT_SYSTEM = (
@@ -57,7 +60,7 @@ PARTS_SCHEMA = """输出 JSON 结构：
      "size": [0.3, 0.3, 0.55], "material": "metal",
      "prompt": "生成这个零件用的图像描述，突出形状和材质，20 字内",
      "placement": "挂在正门右侧的石墙上，离地约 2.1 米",
-     "anchor": "o02", "offset": [1.2, 2.1, 0.2]}
+     "anchor": "o02", "offset": [1.2, 0.2, 2.1]}
   ]
 }"""
 
@@ -602,7 +605,9 @@ def heuristic_layout(description: str, limit: int = 14, seed: int | None = None)
     for obj in kept:
         if str(obj.get("prim")) == "foliage":
             obj["species"] = scatter.primary_species(str(obj.get("label") or ""), "tree")
-            obj["count"] = max(1, int(obj.get("count") or 0))
+            # Keep 0 when unspecified so scatter.plan() computes area-based grove density
+            if obj.get("count") is not None:
+                obj["count"] = max(0, int(obj.get("count") or 0))
     return {
         "style": style,
         "metrology": _clean_metrology(None),
@@ -663,29 +668,49 @@ def _sane_size(label: str, category: str, size: list[float]) -> list[float]:
     return [round(w, 2), round(d, 2), round(h, 2)]
 
 
+def _matches_head_noun(label: str, keywords: tuple[str, ...]) -> bool:
+    """True when a structural keyword names the object itself rather than a
+    locational prefix such as '屋檐下长木凳' or '门前石灯笼'."""
+    loc_markers = ("下", "上", "前", "后", "旁", "侧", "边", "角", "里", "内", "外", "中", "的")
+    for k in keywords:
+        idx = label.find(k)
+        if idx < 0:
+            continue
+        tail = label[idx + len(k):]
+        # Followed by a locational marker plus another noun -> modifier, not the object
+        if len(tail) >= 2 and tail[0] in loc_markers:
+            continue
+        return True
+    return False
+
+
 def _sane_slab_sizes(objects: list[dict]) -> None:
     """The vision model returns 3 m thick roofs and 3 m tall "platforms".
-    Clamp flat/vertical parts by what their label actually is."""
+    Clamp flat/vertical structural parts by what their label actually is,
+    without flattening furniture/props that merely mention a location."""
     horizontal = ("屋顶", "挑檐", "屋檐", "地板", "楼板", "层板", "平台", "露台", "地台", "天花", "坡屋顶")
     vertical = ("墙", "幕墙", "玻璃", "窗", "隔断", "格栅", "门")
     rail = ("栏杆", "护栏", "扶手")
     col = ("立柱", "柱子", "支撑柱", "杆")
+    non_structural_cats = {"prop", "furniture", "foliage", "natural", "vegetation", "character", "vehicle"}
     for o in objects:
+        if str(o.get("category") or "").strip().lower() in non_structural_cats:
+            continue
         label = str(o.get("label") or "")
         size = [float(v) for v in (o.get("size") or [1, 1, 1])]
         pos = [float(v) for v in (o.get("pos") or [0, 0, 0])]
-        if any(k in label for k in horizontal):
+        if _matches_head_noun(label, horizontal):
             # a floor/roof/terrace is flat: thickness lives on Z
             size[2] = min(size[2], 0.4)
             if size[2] < 0.12:
                 size[2] = 0.12
-        elif any(k in label for k in rail):
+        elif _matches_head_noun(label, rail):
             size[1] = min(size[1], 0.12)
             size[2] = min(max(size[2], 0.9), 1.2)
-        elif any(k in label for k in col):
+        elif _matches_head_noun(label, col):
             size[0] = min(max(size[0], 0.2), 0.45)
             size[1] = min(max(size[1], 0.2), 0.45)
-        elif any(k in label for k in vertical):
+        elif _matches_head_noun(label, vertical):
             # a wall/glass panel is thin horizontally, tall vertically
             thin_axis = 0 if size[0] <= size[1] else 1
             size[thin_axis] = min(size[thin_axis], 0.2)
@@ -833,7 +858,9 @@ def _reconcile_structure(objects: list[dict]) -> None:
             "white_block": True,
         }
 
-    keep = [o for o in objects if o not in struct]
+    # Preserve non-wall/non-slab structural parts (columns, beams, railings, steps)
+    reconciled_ids = {id(o) for o in walls} | {id(o) for o in slabs}
+    keep = [o for o in objects if id(o) not in reconciled_ids]
     new_parts: list[dict] = []
 
     def _has_slab_near(z: float, tol: float = 0.45) -> bool:
@@ -1539,6 +1566,48 @@ def merge_parts(primary: list[dict], secondary: list[dict], limit: int) -> dict:
     return {"parts": out, "source": "vision+llm" if primary else "llm"}
 
 
+# Props a language model reliably invents when asked to "fill the budget".
+# A mountain cabin with a cedar, a woodpile and a ridge behind it does not
+# suddenly need a well or a clothesline; those were the two phantom parts in
+# the first full run. A word is allowed back only if the brief or an existing
+# layout object actually names it.
+PART_HALLUCINATION_WORDS = (
+    "水井", "晾衣绳", "晾衣架", "风向标", "空调外机", "邮筒", "垃圾桶",
+    "自行车", "喷泉", "雕塑", "广告牌", "消防栓", "电话亭", "旗杆", "路灯",
+)
+_EVIDENCE_POSITION_WORDS = (
+    "左", "右", "中", "上", "下", "前", "后", "旁", "侧", "角", "边", "顶", "底",
+    "近", "远", "内", "外", "根", "檐", "墙", "门", "屋", "柴", "树", "地", "窗",
+)
+
+
+def filter_grounded_parts(parts, description: str = "", layout: dict | None = None,
+                          require_evidence: bool = False) -> list[dict]:
+    """Drop props that cannot be justified by the reference frame.
+
+    `require_evidence` is used for vision-extracted parts: every kept part must
+    carry a position string, never a blank. The word list catches the classic
+    "generic filler" hallucinations even when the model did supply evidence.
+    """
+    labels = " ".join(str(o.get("label") or "")
+                      for o in ((layout or {}).get("objects") or []))
+    context = (str(description or "") + " " + labels).lower()
+    out = []
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        name = str(part.get("name") or part.get("label") or "").strip()
+        hits = [w for w in PART_HALLUCINATION_WORDS if w in name]
+        if hits and not any(w in context for w in hits):
+            continue
+        if require_evidence:
+            ev = str(part.get("evidence") or "").strip()
+            if not ev or not any(k in ev for k in _EVIDENCE_POSITION_WORDS):
+                continue
+        out.append(part)
+    return out
+
+
 def resolve_placement(layout: dict, parts: list[dict]) -> dict[str, dict]:
     """World transform for every part, anchored to a massing object when possible."""
     by_id = {o["id"]: o for o in layout.get("objects") or []}
@@ -1554,11 +1623,11 @@ def resolve_placement(layout: dict, parts: list[dict]) -> dict[str, dict]:
             pos = [
                 round(anchor["pos"][0] + ox, 2),
                 round(anchor["pos"][1] + oy, 2),
-                round(max(anchor["pos"][2] - anchor["size"][2] / 2, 0.0) + off[2] + 0.05, 2),
+                round(max(anchor["pos"][2] - anchor["size"][2] / 2, 0.0) + off[2], 2),
             ]
             rot = [0.0, 0.0, round((anchor.get("rot") or [0, 0, 0])[2] + (part.get("rot_y") or 0), 1)]
         else:
-            pos = [round(-6 + 12 * ((i * 0.618) % 1), 2), round(3 + 9 * ((i * 0.382) % 1), 2), 0.05]
+            pos = [round(-6 + 12 * ((i * 0.618) % 1), 2), round(3 + 9 * ((i * 0.382) % 1), 2), 0.0]
             rot = [0.0, 0.0, round((i * 47) % 360, 1)]
         out[part["id"]] = {
             "pos": pos,
@@ -1722,18 +1791,24 @@ VISION_SCHEMA = """{
 DETAIL_RULES = """只输出一个 JSON 对象，不要分析、不要逐条推理、不要英文思考；第一个字符必须是 {，最后一个字符必须是 }。
 你在看一张已经定稿的场景图，任务是找出"如果缺了就不像这张图"的小东西。
 大体块（楼、墙、屋顶、路面、山体、树林）已经建好了，不要再列它们。
-只列能从画面里指出位置、尺寸在 0.05-3 米之间的细节，例如：
-- 建筑附属：烟囱、雨棚、招牌、壁灯、落水管、窗台花箱、空调外机、天线、晾衣绳、门牌、百叶
-- 街具：路灯、长椅、垃圾桶、邮筒、自行车、木箱、木桶、柴堆、花盆、踏步石、水洼、车辙
-- 植被：画面里独立的一棵树/一丛灌木/一束枯枝/一片草（不是整片林）
-- 破损：缺角的瓦、翘起的木板、墙上的裂缝、倒下的栅栏、堆在墙根的雪
+
+【最重要】只列你在这张图里能明确指认的物体。
+禁止推测、禁止因为"这类场景通常会有"就补一个、禁止把大体块拆成小件、禁止列画面里看不见或只露出一点的东西。
+每一个零件都必须写出它在画面里的具体位置（例如"左前景柴堆旁"、"右侧屋檐下"），写不出位置的一律不列。
+不要列：水井、晾衣绳、风向标、空调外机、路灯、邮筒、垃圾桶、自行车、喷泉、雕塑、广告牌、消防栓——除非你确实在图里看见了它。
+
+只列尺寸在 0.05-3 米之间的细节，例如：
+- 建筑附属：烟囱、门口踏步石、窗台、雨棚、门牌、落水管
+- 户外物件：长椅、木箱、木桶、柴堆、花盆、踏步石、门廊栏杆
+- 植被：画面里独立的一棵树/一丛灌木/一束枯枝（不是整片林）
+- 破损：缺角的瓦、翘起的木板、堆在墙根的雪
 
 坐标：米，Z 向上。offset 是相对 anchor 对象中心的偏移；anchor 必须是布局里已有的 id。
-尺寸按画面比例估：门高 2.05 米、窗台高 0.9 米、路灯 4 米、自行车 1.7 米长、木箱 0.6 米。
+尺寸按画面比例估：门高 2.05 米、窗台高 0.9 米、木箱 0.6 米、踏步石 0.5 米。
 只输出 JSON：{"parts": [{"label","anchors":["o02"],"offset":[dx,dy,dz],"size":[宽,厚,高],
 "prim":"box|cylinder|cone|sphere|plane","material":"wood|metal|stone|plaster|glass|foliage",
-"evidence":"画面里的位置，10 字内"}]}
-数量 6-18 个。宁可少列，也不要列画面里看不见的东西。"""
+"evidence":"画面里的具体位置，10 字内"}]}
+数量 4-12 个。宁可少列，也不要列画面里看不见的东西；不确定的一律不列。"""
 
 
 def project_objects(layout: dict, width: int, height: int, pad: float = 0.06) -> dict:
@@ -1858,7 +1933,14 @@ def refine_layout(settings: dict, step_cfg: dict, map_path: str, layout: dict, d
         raw = llm.parse_json(msg.get("content") or msg.get("reasoning_content") or "")
         if not isinstance(raw, dict) or not raw.get("objects"):
             return None
+        # Preserve fields that refine_layout did not send to the VLM so camera,
+        # palette, metrology, scale_anchor, style and source are never silently wiped.
+        for keep_key in ("camera", "palette", "metrology", "scale_anchor", "style", "title", "source"):
+            if not raw.get(keep_key) and layout.get(keep_key):
+                raw[keep_key] = layout[keep_key]
         fixed = _normalize_layout(raw, description, limit)
+        if layout.get("source") and fixed.get("source") in (None, "", "heuristic"):
+            fixed["source"] = layout["source"]
         # the self-check only rewrites massing; the detail ledger is evidence
         # from the frame and must survive the round trip
         if not fixed.get("details") and layout.get("details"):

@@ -93,6 +93,34 @@ def get_library():
     return {"ok": True, **library.stats(_settings())}
 
 
+@app.get("/api/catalog/stats")
+def get_catalog_stats():
+    from . import asset_catalog, asset_presets
+    return {"ok": True, "catalog": asset_catalog.stats(), "species": asset_presets.stats()}
+
+
+@app.get("/api/catalog/search")
+def search_catalog(q: str = "", limit: int = 8, mesh_only: bool = True):
+    from . import asset_catalog
+    hits = asset_catalog.match_scored(q, limit=max(1, min(30, limit)), mesh_only=mesh_only)
+    out = []
+    for score, entry in hits:
+        ready = asset_catalog.lookup(entry["id"])
+        out.append({
+            "id": entry["id"], "label": entry["label"], "category": entry["category"],
+            "strategy": entry["strategy"], "material": entry["material"], "size": entry["size"],
+            "score": score, "ready": bool(ready),
+            "meta": (ready or {}).get("meta") or {},
+        })
+    return {"ok": True, "query": q, "results": out}
+
+
+@app.get("/api/species")
+def get_species():
+    from . import asset_presets
+    return {"ok": True, **asset_presets.stats()}
+
+
 @app.post("/api/library/prune")
 def prune_library():
     settings = _settings()
@@ -125,6 +153,37 @@ async def env_detect(payload: dict = Body(default={})):
 @app.post("/api/env/launch-comfy")
 def launch_comfy():
     return config.launch_comfy(_settings())
+
+
+@app.put("/api/projects/{pid}/brief")
+async def put_project_brief(pid: str, payload: dict = Body(...)):
+    project = _project(pid)
+    spec = pipeline.update_brief(project, payload)
+    return {"ok": True, "brief_spec": spec}
+
+
+@app.post("/api/projects/{pid}/references")
+async def add_project_reference(pid: str, payload: dict = Body(...)):
+    import base64
+    project = _project(pid)
+    raw = None
+    if payload.get("data_base64"):
+        raw = base64.b64decode(str(payload["data_base64"]).split(",")[-1])
+    try:
+        res = pipeline.add_reference_media(
+            project,
+            role=str(payload.get("role") or "prototype"),
+            label=str(payload.get("label") or ""),
+            source_path=payload.get("path"),
+            raw_bytes=raw,
+            source_url=payload.get("url"),
+            notes=str(payload.get("notes") or ""),
+            target_object_id=str(payload.get("target_object_id") or ""),
+            select=bool(payload.get("select", True)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+    return {"ok": True, **res}
 
 
 @app.post("/api/projects/{pid}/open-folder")
@@ -268,6 +327,35 @@ async def step1_select(pid: str, payload: dict = Body(...)):
     return _public(project)
 
 
+@app.post("/api/projects/{pid}/step1/import-image")
+async def step1_import_image(pid: str, payload: dict = Body(...)):
+    """Import an external or agent-generated concept image into Step 1."""
+    import base64
+    import binascii
+    project = _project(pid)
+    raw_bytes = None
+    if payload.get("data"):
+        data = str(payload["data"])
+        if "," in data and data.strip().startswith("data:"):
+            data = data.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(data, validate=False)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="图片 base64 无效：" + str(exc)[:80])
+    try:
+        record = pipeline.import_scene_image(
+            project,
+            source_path=payload.get("path"),
+            raw_bytes=raw_bytes,
+            prompt=str(payload.get("prompt") or ""),
+            label=str(payload.get("label") or "imported"),
+            select=bool(payload.get("select", True)),
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"image": record, "project": _public(project)}
+
+
 # ----------------------------------------------------------------- uploads
 @app.post("/api/projects/{pid}/uploads")
 def upload_aux(pid: str, payload: dict = Body(...)):
@@ -372,6 +460,96 @@ async def step2(pid: str, payload: dict = Body(default={})):
     return {"job": job.snapshot()}
 
 
+@app.put("/api/projects/{pid}/layout")
+async def put_layout(pid: str, payload: dict = Body(...)):
+    """Replace layout with an agent/user-authored layout JSON and render blockout."""
+    project = _project(pid)
+    raw_layout = payload.get("layout") or payload
+    try:
+        res = pipeline.apply_custom_layout(
+            project, _settings(), raw_layout,
+            normalize=bool(payload.get("normalize", True)),
+            render_blockout=bool(payload.get("render_blockout", True)),
+            limit=int(payload.get("limit") or 24),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="布局应用失败：" + str(exc)[:200])
+    return {"ok": True, **res}
+
+
+@app.patch("/api/projects/{pid}/layout")
+async def patch_layout_route(pid: str, payload: dict = Body(...)):
+    """Granularly add/update/delete layout objects, ground, palette or style."""
+    project = _project(pid)
+    try:
+        res = pipeline.patch_layout(
+            project, _settings(), payload,
+            render_blockout=bool(payload.get("render_blockout", False)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="布局修改失败：" + str(exc)[:200])
+    return {"ok": True, **res}
+
+
+@app.patch("/api/projects/{pid}/shells/{index}")
+async def patch_shell_route(pid: str, index: int, payload: dict = Body(...)):
+    project = _project(pid)
+    try:
+        shell = pipeline.patch_shell(project, index, payload)
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True, "shell": shell}
+
+
+@app.put("/api/projects/{pid}/camera")
+async def put_camera(pid: str, payload: dict = Body(...)):
+    project = _project(pid)
+    cam = pipeline.set_camera(
+        project,
+        position=payload.get("position"),
+        look_at=payload.get("look_at"),
+        fov=payload.get("fov"),
+        lock=bool(payload.get("lock", True)),
+    )
+    return {"ok": True, "camera": cam}
+
+
+@app.get("/api/projects/{pid}/preflight")
+def get_preflight(
+    pid: str,
+    provider: str | None = None,
+    part_provider: str | None = None,
+    hero: bool | None = None,
+    use_catalog: bool | None = None,
+    force: bool = False,
+    force_ai: bool = False,
+    model_ids: str = "",
+):
+    """Pre-flight every layout object & part before spending GPU time."""
+    from . import asset_preflight
+    project = _project(pid)
+    params: dict[str, Any] = {}
+    if provider:
+        params["provider"] = provider
+    if part_provider:
+        params["part_provider"] = part_provider
+    if hero is not None:
+        params["hero"] = hero
+    if use_catalog is not None:
+        params["use_catalog"] = use_catalog
+    if force:
+        params["force"] = True
+    if force_ai:
+        params["force_ai"] = True
+    if model_ids.strip():
+        params["model_ids"] = [x.strip() for x in model_ids.split(",") if x.strip()]
+    try:
+        report = asset_preflight.scan(project.path, _settings(), params or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, **report}
+
+
 @app.post("/api/projects/{pid}/open")
 async def open_blend(pid: str, payload: dict = Body(default={})):
     project = _project(pid)
@@ -434,7 +612,7 @@ def set_prototypes(pid: str, payload: dict = Body(default={})):
     else:
         protos[kind] = path
     project.data["prototypes"] = protos
-    project.invalidate_from(5)
+    project.invalidate_from(4)
     project.save()
     return {"prototypes": protos}
 
@@ -506,7 +684,7 @@ def model_import(pid: str, mid: str, payload: dict = Body(...)):
         protos[bucket] = record["file"]
         project.data["prototypes"] = protos
         project.log(5, "登记原型：" + bucket + " ← " + (obj.get("label") or mid))
-    project.invalidate_from(5)
+    project.invalidate_from(4)
     pipeline.refresh_suggestions(project)
     project.log(3, "外部导入模型：" + (obj.get("label") or mid))
     project.save()
@@ -528,7 +706,7 @@ def model_as_prototype(pid: str, mid: str):
     protos = dict(project.data.get("prototypes") or {})
     protos[bucket] = model["file"]
     project.data["prototypes"] = protos
-    project.invalidate_from(5)
+    project.invalidate_from(4)
     project.log(5, "设为原型：" + bucket + " ← " + (obj.get("label") or mid))
     project.save()
     return {"prototypes": protos, "bucket": bucket}
@@ -596,6 +774,13 @@ async def part_regenerate(pid: str, part_id: str, payload: dict = Body(default={
     return {"job": job.snapshot()}
 
 
+@app.post("/api/projects/{pid}/parts")
+async def part_create(pid: str, payload: dict = Body(...)):
+    project = _project(pid)
+    part = pipeline.add_part(project, payload)
+    return {"ok": True, "part": part}
+
+
 @app.patch("/api/projects/{pid}/parts/{part_id}")
 async def part_update(pid: str, part_id: str, payload: dict = Body(...)):
     project = _project(pid)
@@ -630,6 +815,17 @@ async def step5(pid: str, payload: dict = Body(default={})):
     job = _start(project, 5, "integrate", "融合场景与零件",
                  lambda j: pipeline.run_step5(project, settings, params, j), 4)
     return {"job": job.snapshot()}
+
+
+@app.post("/api/projects/{pid}/step5/rerender")
+async def step5_rerender(pid: str, payload: dict = Body(default={})):
+    """Fast look-dev polish render on existing scene.blend (seconds, no rebuild)."""
+    project = _project(pid)
+    try:
+        res = pipeline.rerender_integrated(project, _settings(), payload)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+    return {"ok": True, **res}
 
 
 @app.patch("/api/projects/{pid}/placement/{part_id}")
@@ -771,6 +967,11 @@ def get_file(p: str, pid: str = ""):
 def project_logs(pid: str, limit: int = 200):
     project = _project(pid)
     return {"logs": (project.data.get("logs") or [])[-limit:]}
+
+
+# ----------------------------------------------------- Streamable HTTP MCP
+from . import mcp_server as _mcp_server  # noqa: E402
+_mcp_server.mount_http_routes(app)
 
 
 # ---------------------------------------------------------------------- web ui

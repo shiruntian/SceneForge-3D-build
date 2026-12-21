@@ -16,7 +16,20 @@ import random
 AGGREGATE_PRIMS = {"foliage", "rock"}
 AGGREGATE_WORDS = (
     "林", "树", "丛", "灌木", "草", "花", "芦苇", "石", "岩", "崖", "山", "丘",
-    "群", "堆", "礁", "雪松", "松林", "竹林",
+    "礁", "雪松", "松林", "竹林",
+)
+# "群"/"堆" were removed on purpose: "木柴堆" and "建筑群" are single props, not
+# a wild cluster, and defaulting an unknown aggregate to `tree` planted a grove
+# on top of them.
+
+# A building whose label merely mentions stone ("两层木石结构主楼") or a lawn
+# ("门前草地") used to satisfy AGGREGATE_WORDS and was scattered as a boulder
+# field / a cedar grove.  Anything that is built, paved or planted flat wins
+# over the aggregate words: only a genuinely wild cluster is scattered.
+BUILDING_WORDS = (
+    "楼", "屋", "房", "棚", "亭", "塔", "桥", "门", "窗", "墙", "屋顶", "烟囱",
+    "平台", "台阶", "楼梯", "廊", "地基", "基座", "地面", "草地", "草坪",
+    "路面", "广场", "水面", "天花板", "地板", "栏杆", "梁", "柱", "台阶石",
 )
 
 # square metres of footprint per instance, and the hard caps
@@ -36,12 +49,18 @@ def species_for(label: str, index: int, prototype: str) -> str:
     text = str(label or "")
     if prototype == "rock":
         return ROCK_SPECIES[index % len(ROCK_SPECIES)]
+    if "云杉" in text or "冷杉" in text:
+        return "fir" if index % 4 else "pine"
     if "雪松" in text or "杉" in text:
         return "cedar" if index % 3 else "fir"
     if "松" in text:
         return "pine" if index % 3 else "cedar"
     if "阔叶" in text or "梧桐" in text or "樱" in text:
         return "broadleaf" if index % 2 else "pine"
+    if "灌" in text or "矮" in text or "shrub" in text.lower() or "bush" in text.lower():
+        return "shrub"
+    if "枯" in text or "死树" in text or "dead" in text.lower():
+        return "dead"
     return TREE_SPECIES[index % len(TREE_SPECIES)]
 
 
@@ -69,15 +88,24 @@ def is_aggregate(obj: dict) -> bool:
     """Should this object be scattered instead of built as one solid?"""
     prim = str(obj.get("prim") or "").lower()
     label = str(obj.get("label") or "")
+    # An explicit foliage/rock primitive (e.g. "屋侧雪松林", "门前松树丛") is an
+    # aggregate even when its locational prefix mentions 屋/门/桥/楼; only reject
+    # flat lawns/surfaces that were mis-tagged.
+    if prim in AGGREGATE_PRIMS:
+        if any(w in label for w in ("草地", "草坪", "地面", "路面", "广场", "水面", "屋顶")):
+            return False
+        return True
     if any(word in label for word in INFRA_WORDS):
+        return False
+    # built / paved / planted-flat objects are never a wild cluster, even when
+    # their name happens to contain 石 or 草 ("木石结构主楼", "门前草地")
+    if any(word in label for word in BUILDING_WORDS):
         return False
     size = obj.get("size") or [0, 0, 0]
     try:
         footprint = float(size[0]) * float(size[1])
     except Exception:
         footprint = 0.0
-    if prim in AGGREGATE_PRIMS:
-        return True
     if any(word in label for word in AGGREGATE_WORDS) and footprint >= 6.0:
         return True
     return False
@@ -100,14 +128,18 @@ def primary_species(label: str, prototype: str) -> str:
     text = str(label or "")
     if prototype == "rock":
         return "boulder"
+    if "云杉" in text or "冷杉" in text:
+        return "fir"
     if "雪松" in text or "杉" in text:
         return "cedar"
     if "松" in text:
         return "pine"
     if "阔叶" in text or "梧桐" in text or "樱" in text:
         return "broadleaf"
-    if "灌" in text or "矮" in text:
+    if "灌" in text or "矮" in text or "shrub" in text.lower() or "bush" in text.lower():
         return "shrub"
+    if "枯" in text or "死树" in text or "dead" in text.lower():
+        return "dead"
     return "cedar"
 
 

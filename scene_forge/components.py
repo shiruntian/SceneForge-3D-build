@@ -173,8 +173,8 @@ def door(style: str, width: float, height: float, wall: float, seed: int = 0) ->
         out.append(_box(0, 0.05, h * 0.32, w * 0.86, 0.04, 0.07, "wood", "门板线"))
 
     # threshold and a step in front: a door that meets the ground flat looks painted on
-    out.append(_box(0, 0.12, 0.06, w + 0.5, 0.5, 0.12, "stone", "门槛"))
-    out.append(_box(0, 0.34, 0.15, w + 0.8, 0.62, 0.30, "stone", "门前踏步"))
+    out.append(_box(0, 0.12, 0.05, w + 0.5, 0.45, 0.10, "stone", "门槛"))
+    out.append(_box(0, 0.42, 0.06, w + 0.8, 0.56, 0.12, "stone", "门前踏步"))
     # every entrance gets a canopy: it casts the one shadow that tells the eye
     # "this is a door" from a distance, whatever the style
     canopy_kind = {"industrial": "metal", "rustic": "wood"}.get(style, "stone")
@@ -524,13 +524,15 @@ def chimney_stack(style: str, width: float, depth: float, roof_z: float, rise: f
 
 
 
-def wall_light(style: str, wall: float) -> list[dict]:
+def wall_light(style: str, wall: float, width: float = 0.0) -> list[dict]:
     """A lantern beside the door: cheap, and it makes an entrance read at night."""
     t = max(0.12, float(wall))
+    # Mount beside the door jamb instead of centred inside the doorway
+    u = (max(0.7, float(width)) / 2.0 + 0.30) if float(width or 0.0) > 0.0 else 0.75
     if style == "industrial":
-        return [_box(0, 0.02, 2.4, 0.5, 0.14, 0.10, "metal", "壁灯支架")]
+        return [_box(u, 0.04, 2.35, 0.42, 0.14, 0.10, "metal", "壁灯支架")]
     return [
-        _box(0, 0.10, 2.35, 0.10, 0.24, 0.10, "metal", "壁灯支架"),
-        _box(0, 0.20, 2.20, 0.22, 0.24, 0.30, "metal", "壁灯"),
-        _box(0, 0.26, 2.20, 0.16, 0.10, 0.22, "glass", "灯罩"),
+        _box(u, 0.10, 2.30, 0.10, 0.24, 0.10, "metal", "壁灯支架"),
+        _box(u, 0.20, 2.15, 0.22, 0.24, 0.30, "metal", "壁灯"),
+        _box(u, 0.26, 2.15, 0.16, 0.10, 0.22, "glass", "灯罩"),
     ]

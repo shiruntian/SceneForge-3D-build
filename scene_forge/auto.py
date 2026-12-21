@@ -78,8 +78,11 @@ def policy(settings: dict, project) -> dict:
     if comfy_installed:
         have, total = config._trellis_weights_ready(comfy_dir)
         t2_weights = have == total
+    tripo_key = str(env.get("tripo_key") or (settings.get("providers", {}).get("tripo") or {}).get("api_key") or "").strip()
     if t2_ready or t2_weights:
         model_provider = "trellis"
+    elif tripo_key:
+        model_provider = "tripo"
     elif hy_ready or hy_dir:
         model_provider = "hunyuan"
     else:
@@ -95,6 +98,7 @@ def policy(settings: dict, project) -> dict:
 
     model_note = {
         "trellis": "3D：TRELLIS.2 原生 PBR（ComfyUI 内烘焙）",
+        "tripo": "3D：Tripo 云端 PBR",
         "hunyuan": "3D：Hunyuan3D 本地（纹理不可用，参考色补色）",
         "procedural": "3D：本地程序化（未配置可用 3D 服务）",
     }[model_provider]
@@ -155,6 +159,7 @@ def run_auto(project, settings: dict, params: dict, job) -> dict:
                 if project.data.get("parts"):
                     result = pipeline.run_step4(project, settings, pol["parts"], job)
                 else:
+                    project.set_step(4, status="done", progress=100, summary="无需额外建模零件")
                     result = {"summary": "没有需要额外建模的零件"}
             elif n == 5:
                 result = pipeline.run_step5(project, settings, {}, job)

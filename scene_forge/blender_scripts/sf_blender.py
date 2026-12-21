@@ -188,6 +188,19 @@ def build_instance(name, item, species, seed):
     return obj
 
 
+def _mark_library_pbr(obj, plan, buckets):
+    """Flag a grove built from the prebuilt species library.
+
+    mode_integrate() deliberately skips the flat procedural material for meshes
+    that already carry baked albedo/normal/AO. Without this tag the join result
+    loses it, and every TRELLIS.2 tree renders as a flat green blob.
+    """
+    obj["sf_pbr"] = True
+    obj["sf_scatter"] = {"prototype": plan["prototype"],
+                         "count": plan["count"], "library": int(buckets)}
+    return obj
+
+
 def build_scatter_object(name, spec, shells=None):
     """Decompose a grove or a scree field into many individual plants/rocks.
 
@@ -195,11 +208,29 @@ def build_scatter_object(name, spec, shells=None):
     Instances are cheap, every one keeps its own species, scale and rotation, and
     the count follows the footprint area (see scene_forge/scatter.py).
     """
-    plan = scatter.plan(spec, avoid=[])
+    # Plan in LOCAL space. mode_integrate() positions the finished grove at
+    # spec["pos"] afterwards; feeding the absolute pos into scatter.plan()
+    # baked those coordinates into every instance and then shifted the whole
+    # join again, pushing library groves out of the camera frame.
+    local = dict(spec)
+    local["pos"] = [0.0, 0.0, 0.0]
+    plan = scatter.plan(local, avoid=[])
+    # Filter instances that overlap buildings in world space so trees never
+    # spawn inside shells, while keeping the plan itself in local coordinates.
+    if shells and plan.get("items"):
+        ox = float((spec.get("pos") or [0.0, 0.0, 0.0])[0])
+        oy = float((spec.get("pos") or [0.0, 0.0, 0.0])[1])
+        kept_items = [
+            it for it in plan["items"]
+            if not scatter._blocked(ox + float(it["x"]), oy + float(it["y"]), shells)
+        ]
+        if kept_items:
+            plan = {**plan, "items": kept_items, "count": len(kept_items)}
     available = spec.get("prototypes") or {}
     if available:
         merged = _instances_multi(name, plan, available)
         if merged is not None:
+            _mark_library_pbr(merged, plan, len(available))
             print("scatter: %s from %d prototype bucket(s), %d instances"
                   % (name, len(available), plan["count"]))
             return merged
@@ -207,6 +238,7 @@ def build_scatter_object(name, spec, shells=None):
     if prototype and os.path.isfile(prototype):
         merged = _instances_from_path(name, spec, prototype, plan)
         if merged is not None:
+            _mark_library_pbr(merged, plan, 1)
             print("scatter: %s prototype from %s, %d instances"
                   % (name, os.path.basename(prototype), plan["count"]))
             return merged
@@ -325,11 +357,22 @@ def _instances_multi(name, plan, available):
     for item in items:
         groups.setdefault(str(item.get("species") or "default"), []).append(item)
     fallback = next(iter(available.values()))
+    strict = os.environ.get("SF_STRICT_ASSETS", "").lower() in ("1", "true", "yes", "on")
     copies = []
     loaded = {}
     templates = []
     for species, group in groups.items():
-        path = available.get(species) or available.get("default") or fallback
+        path = available.get(species) or available.get("default")
+        if not path and species in ("slab", "pebble") and available.get("boulder"):
+            # Rock sub-variants reuse the boulder species mesh cleanly under strict mode
+            path = available.get("boulder")
+        if not path:
+            if strict:
+                # A grove of the wrong tree is worse than a visible gap: it
+                # reads as "the scene is done" while the brief is not met.
+                print("STRICT_MISSING_SPECIES:", species, "(bucket skipped)")
+                continue
+            path = fallback
         if not path or not os.path.isfile(path):
             continue
         if path in loaded:
@@ -341,17 +384,24 @@ def _instances_multi(name, plan, available):
                 bpy.context.scene.collection.objects.link(dup)
                 height = max(0.4, float(item.get("h") or 1.0))
                 dup.scale = (height, height, height)
-                dup.location = (item["x"], item["y"], template.get("sf_low", 0.0) * height)
+                dup.location = (item["x"], item["y"], -template.get("sf_low", 0.0) * height)
                 dup.rotation_euler = (0, 0, math.radians(item.get("rot") or 0.0))
                 copies.append(dup)
             continue
         try:
-            base = globals()["import_mesh_any"](path, "%s_%s" % (name, species))
+            base = globals()["import_mesh_any"](path, "%s_%s" % (name, species), weld=False)
         except Exception as exc:  # noqa: BLE001
             print("prototype import failed:", species, exc)
             continue
         if base is None:
             continue
+        # Clone materials with species-unique names so joining multi-species
+        # groves never collapses two TRELLIS "material_0" slots into one.
+        for mi, mat in enumerate(list(base.data.materials)):
+            if mat is not None:
+                mcopy = mat.copy()
+                mcopy.name = "SF_%s_%d" % (species, mi)
+                base.data.materials[mi] = mcopy
         bpy.context.view_layer.update()
         factor = 1.0 / max(float(base.dimensions.z), 1e-4)
         base.scale = (factor, factor, factor)
@@ -371,7 +421,7 @@ def _instances_multi(name, plan, available):
             bpy.context.scene.collection.objects.link(dup)
             height = max(0.4, float(item.get("h") or 1.0))
             dup.scale = (height, height, height)
-            dup.location = (item["x"], item["y"], low * height)
+            dup.location = (item["x"], item["y"], -low * height)
             dup.rotation_euler = (0, 0, math.radians(item.get("rot") or 0.0))
             copies.append(dup)
     for template in templates:
@@ -417,7 +467,9 @@ def _instances_from_path(name, spec, path, plan):
         dup = base.copy()
         dup.data = base.data.copy()
         bpy.context.scene.collection.objects.link(dup)
-        dup.location = (item["x"], item["y"], -low)
+        k = max(0.4, float(item.get("h") or target_h)) / max(target_h, 1e-4)
+        dup.scale = (k, k, k)
+        dup.location = (item["x"], item["y"], -low * k)
         dup.rotation_euler = (0, 0, math.radians(item.get("rot") or 0.0))
         copies.append(dup)
     return _join_parts(copies, name)
@@ -529,7 +581,7 @@ def _street_furniture(spec, texture_dir, made):
     ox, oy, along, outward, span = _street_frame(spec)
     side = _front_side(spec)
     door = _door_along(spec, side)
-    wood, metal, stone, glass_boxes = [], [], [], []
+    wood, metal, stone, foliage_boxes, glass_boxes = [], [], [], [], []
     front = 2.35
     # ---- fence: posts + two rails, with a gap in front of the door ----------
     if span >= 5.0:
@@ -569,7 +621,8 @@ def _street_furniture(spec, texture_dir, made):
     metal.append(_bx((0.12, 0.12, 3.05), (lx, ly, 1.52)))
     metal.append(_bx((0.34, 0.34, 0.08), (lx, ly, 0.04)))
     arm = 0.42
-    metal.append(_bx((arm, 0.07, 0.07), (lx + outward[0] * arm / 2, ly + outward[1] * arm / 2, 3.02)))
+    arm_size = (arm, 0.07, 0.07) if abs(outward[0]) > 0.5 else (0.07, arm, 0.07)
+    metal.append(_bx(arm_size, (lx + outward[0] * arm / 2, ly + outward[1] * arm / 2, 3.02)))
     hx, hy = lx + outward[0] * arm, ly + outward[1] * arm
     metal.append(_bx((0.30, 0.30, 0.06), (hx, hy, 2.94)))
     glass_boxes.append(_bx((0.22, 0.22, 0.30), (hx, hy, 2.78)))
@@ -595,7 +648,7 @@ def _street_furniture(spec, texture_dir, made):
     px = ox + along[0] * planter + outward[0] * 0.62
     py = oy + along[1] * planter + outward[1] * 0.62
     stone.append(_bx((0.72, 0.5, 0.42), (px, py, 0.21)))
-    glass_boxes.append(_bx((0.62, 0.4, 0.16), (px, py, 0.48)))
+    foliage_boxes.append(_bx((0.62, 0.4, 0.16), (px, py, 0.48)))
     # ---- a puddle: EEVEE picks up the sky, which reads as wet ground --------
     try:
         bpy.ops.mesh.primitive_cylinder_add(
@@ -612,6 +665,7 @@ def _street_furniture(spec, texture_dir, made):
         ("SF_street_wood", wood, "wood", "trim"),
         ("SF_street_metal", metal, "metal", "trim"),
         ("SF_street_stone", stone, "stone", "trim"),
+        ("SF_street_foliage", foliage_boxes, "foliage", "trim"),
     ):
         if not boxes:
             continue
@@ -642,11 +696,12 @@ def scatter_dressing(shell_specs, texture_dir, seed=0):
             continue
         kind = "stone" if "rock" in obj.name.lower() else "foliage"
         obj.data.materials.append(stone if kind == "stone" else foliage)
-    for spec in shell_specs or []:
-        try:
-            _street_furniture(spec, texture_dir, made)
-        except Exception as exc:  # noqa: BLE001
-            print("street furniture failed:", exc)
+    if os.environ.get("SF_SKIP_STREET_FURNITURE") != "1":
+        for spec in shell_specs or []:
+            try:
+                _street_furniture(spec, texture_dir, made)
+            except Exception as exc:  # noqa: BLE001
+                print("street furniture failed:", exc)
     print("street: %d props" % (len(made)))
     return made
 
@@ -676,18 +731,28 @@ def _material_kind(obj):
 
 
 def tune_texture_scale():
-    """Scale metric UVs per material so tiles/bricks/planks are life-sized."""
+    """Scale metric UVs per material so tiles/bricks/planks are life-sized.
+
+    Metric UVs start at 1 UV unit = 1 m; dividing by UV_SCALE (metres per tile)
+    makes one texture repeat every ``factor`` metres instead of every metre.
+    """
     touched = 0
     for obj in bpy.context.scene.objects:
         if obj.type != "MESH" or obj.get("sf_uv_scaled"):
+            continue
+        if obj.get("sf_pbr") or obj.get("sf_catalog") or obj.get("sf_preserve_mesh"):
+            continue
+        # Only scale SceneForge's own SF_* procedural materials, never baked AI UVs
+        if not any(slot.material and str(slot.material.name or "").startswith("SF_")
+                   for slot in obj.material_slots):
             continue
         factor = UV_SCALE.get(_material_kind(obj), 1.0)
         if abs(factor - 1.0) < 0.01:
             continue
         for layer in obj.data.uv_layers:
             for datum in layer.data:
-                datum.uv[0] *= factor
-                datum.uv[1] *= factor
+                datum.uv[0] /= factor
+                datum.uv[1] /= factor
         obj["sf_uv_scaled"] = 1
         touched += 1
     return touched
@@ -936,7 +1001,8 @@ _FINISHED = {"done": False}
 
 
 def render_to(path):
-    if not _FINISHED["done"]:
+    engine = str(getattr(bpy.context.scene.render, "engine", "") or "")
+    if not _FINISHED["done"] and engine != "BLENDER_WORKBENCH":
         try:
             cinematic_finish()
         except Exception as exc:  # noqa: BLE001

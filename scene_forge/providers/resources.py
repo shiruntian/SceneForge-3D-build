@@ -1,28 +1,24 @@
-"""Single owner of the heavy local services.
+"""VRAM handoff for services started by this SceneForge process.
 
-ComfyUI (~5 GB VRAM), Hunyuan3D (~7.7 GB VRAM) and Blender/UE do not fit on this
-machine at the same time. Every stage therefore asks for exactly the one service
-it needs; the others are shut down first and the card is *verified* to be free
-before the caller continues.
-
-Unlike the old implementation this module trusts `nvidia-smi` instead of
-`wmic` (removed in Windows 11 24H2) and it polls the real VRAM number after a
-kill, so "did we actually free the card?" is answered with a measurement instead
-of an assumption.
+Discovered processes can be reused or left to finish booting. Only a live
+Popen handle returned to this instance gives it ownership of a service.
 """
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 
 _LOCK = threading.RLock()
+_MANAGED: dict[str, subprocess.Popen] = {}
 
-# a process is one of ours when its command line contains *all* of a group
+# Read-only discovery, including services started before a workbench restart.
 _SERVICE_MATCH = {
     "comfy": (("comfyui", "main.py"), ("comfy", "main.py")),
-    "hunyuan": (("api_server.py",),),
+    "hunyuan": (("hunyuan", "api_server.py"), ("hy3d", "api_server.py")),
 }
 
 LAST: dict = {"want": "", "detail": "", "at": 0.0}
@@ -33,13 +29,14 @@ _HISTORY: list[dict] = []
 def _ps_list() -> list[dict]:
     """Every python.exe with its command line, via CIM (wmic is going away)."""
     script = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
         "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
     )
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=25,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=25,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.strip()
     except Exception:
@@ -61,23 +58,66 @@ def _ps_list() -> list[dict]:
     return rows
 
 
-def _pids(kind: str) -> list[int]:
-    groups = _SERVICE_MATCH.get(kind) or ((),)
+def _pids(kind: str, rows: list[dict] | None = None) -> list[int]:
+    groups = _SERVICE_MATCH.get(kind)
+    if not groups:
+        return []
     found = []
-    me = None
-    for row in _ps_list():
+    me = os.getpid()
+    for row in (rows if rows is not None else _ps_list()):
         low = row["cmd"].lower()
-        if not low:
+        if not low or row["pid"] == me:
             continue
         if any(all(needle in low for needle in group) for group in groups):
             found.append(row["pid"])
-    if me in found:
-        found.remove(me)
     return found
 
 
 def running() -> dict:
-    return {"comfy": bool(_pids("comfy")), "hunyuan": bool(_pids("hunyuan"))}
+    rows = _ps_list()
+    return {kind: bool(managed_pid(kind) or _pids(kind, rows)) for kind in _SERVICE_MATCH}
+
+
+@contextmanager
+def launch_lock():
+    """Serialize discovery and spawn across threads, stdio clients and the UI."""
+    from .. import config
+
+    with _LOCK:
+        gate = config.APP_ROOT / "logs" / "services.launch.lock"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        # Closing the handle also releases the OS lock after a failed launch.
+        with gate.open("a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+
+def managed_pid(kind: str) -> int | None:
+    """Forget exited children, even if their PID has since been reused."""
+    with _LOCK:
+        proc = _MANAGED.get(kind)
+        if proc is None:
+            return None
+        if proc.poll() is not None:
+            del _MANAGED[kind]
+            return None
+        return proc.pid
+
+
+def register(kind: str, proc: subprocess.Popen) -> None:
+    """Record the child immediately after Popen, inside launch_lock()."""
+    if kind not in _SERVICE_MATCH or proc.pid <= 0 or proc.pid == os.getpid():
+        raise ValueError("无效的本地服务进程")
+    with _LOCK:
+        if managed_pid(kind) is not None and _MANAGED[kind] is not proc:
+            raise RuntimeError(f"{kind} 已有正在运行的受管进程")
+        _MANAGED[kind] = proc
 
 
 # ----------------------------------------------------------------------- vram
@@ -100,7 +140,9 @@ def vram() -> dict | None:
 
 
 def wait_free(target_free_mib: int = 6000, timeout: float = 45.0, log=lambda m: None) -> dict:
-    """Poll the driver until at least *target_free_mib* is available."""
+    """Poll the driver until at least *target_free_mib* (capped to 72% of total
+    VRAM so Windows DWM overhead on 8 GB GPUs never triggers a 40s false stall)
+    is available."""
     started = time.time()
     last = None
     while time.time() - started < timeout:
@@ -108,7 +150,8 @@ def wait_free(target_free_mib: int = 6000, timeout: float = 45.0, log=lambda m: 
         if info is None:
             return {"ok": True, "measured": False, "waited": round(time.time() - started, 1)}
         last = info
-        if info["free_mib"] >= target_free_mib:
+        effective_target = min(int(target_free_mib), int(info["total_mib"] * 0.72)) if info["total_mib"] else int(target_free_mib)
+        if info["free_mib"] >= effective_target:
             return {"ok": True, "measured": True, "waited": round(time.time() - started, 1), **info}
         time.sleep(2.0)
     if last is None:
@@ -117,33 +160,46 @@ def wait_free(target_free_mib: int = 6000, timeout: float = 45.0, log=lambda m: 
     return {"ok": False, "measured": True, "waited": round(time.time() - started, 1), **last}
 
 
-# ---------------------------------------------------------------------- kills
-def _kill(pid: int) -> bool:
+# ------------------------------------------------------------ service handoff
+def _unload_ollama(settings: dict | None) -> None:
+    """Ask Ollama to evict any resident LLM from VRAM before heavy GPU work."""
     try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/F"],
-            capture_output=True, timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return True
+        import requests as _req
+        url = str(((settings or {}).get("env") or {}).get("ollama_url") or "").rstrip("/")
+        if not url:
+            return
+        ps = _req.get(url + "/api/ps", timeout=2.0)
+        if ps.status_code != 200:
+            return
+        for m in (ps.json().get("models") or []):
+            name = m.get("name") or m.get("model")
+            if name:
+                _req.post(url + "/api/generate", json={"model": name, "keep_alive": 0}, timeout=3.0)
     except Exception:
-        return False
+        pass
 
 
 def stop(kind: str, log=lambda m: None) -> int:
-    pids = _pids(kind)
-    killed = 0
-    for pid in pids:
-        if _kill(pid):
-            killed += 1
-    if killed:
-        log(f"已停止 {kind}（{killed} 个进程）")
-    return killed
+    """Stop our own child using its original process handle, never a scanned PID."""
+    with _LOCK:
+        pid = managed_pid(kind)
+        if pid is None:
+            return 0
+        proc = _MANAGED[kind]
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log(f"未能确认 {kind}（PID {pid}）已停止：{exc}")
+            return 0
+        del _MANAGED[kind]
+        log(f"已停止本次启动的 {kind}（PID {pid}）")
+        return 1
 
 
 # --------------------------------------------------------------------- public
 def bring(settings: dict, want: str, log=lambda m: None) -> dict:
-    """Make sure only the requested service family is resident.
+    """Release other managed services and check VRAM after shutdown.
 
     want: "comfy" | "hunyuan" | "none"
 
@@ -154,6 +210,9 @@ def bring(settings: dict, want: str, log=lambda m: None) -> dict:
     want = (want or "none").lower()
     before = vram()
     with _LOCK:
+        env = (settings or {}).get("env") or {}
+        if want in ("comfy", "hunyuan") and env.get("allow_ollama_unload") is True:
+            _unload_ollama(settings)
         killed = []
         if want == "comfy":
             killed = ["hunyuan"] if stop("hunyuan", log) else []
@@ -166,24 +225,24 @@ def bring(settings: dict, want: str, log=lambda m: None) -> dict:
         # a killed process frees VRAM within a second or two, but not instantly.
         # Only verify after a kill: when nothing was killed, a low reading just
         # means the service we are about to start is already loading.
-        target = 6000 if want in ("comfy", "hunyuan") else 7000
-        state = wait_free(target, timeout=40, log=log) if killed else {"ok": True, "measured": False, "waited": 0}
+        target = 5600 if want in ("comfy", "hunyuan") else 6000
+        state = wait_free(target, timeout=35, log=log) if killed else {"ok": True, "measured": False, "waited": 0}
         after = vram()
         if killed and not state.get("ok", True):
             log("警告：显存未完全释放（%s MiB 占用），下一阶段可能触发 OOM" % (after or {}).get("used_mib", "?"))
-    detail = {
-        "want": want,
-        "killed": killed,
-        "vram_before": before,
-        "vram_after": after,
-        "freed": bool(state.get("ok", True)),
-        "measured": bool(state.get("measured")),
-        "waited": state.get("waited", 0),
-        "at": time.time(),
-    }
-    LAST.update(detail)
-    _HISTORY.append({k: detail[k] for k in ("want", "killed", "freed", "waited", "at")})
-    del _HISTORY[:-40]
+        detail = {
+            "want": want,
+            "killed": killed,
+            "vram_before": before,
+            "vram_after": after,
+            "freed": bool(state.get("ok", True)),
+            "measured": bool(state.get("measured")),
+            "waited": state.get("waited", 0),
+            "at": time.time(),
+        }
+        LAST.update(detail)
+        _HISTORY.append({k: detail[k] for k in ("want", "killed", "freed", "waited", "at")})
+        del _HISTORY[:-40]
     return detail
 
 

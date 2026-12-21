@@ -90,20 +90,25 @@ def ensure_image_prompt(project, settings, cfg, job=None) -> str:
     Feeding it the Chinese description produces unrelated pictures, so the
     description is translated and expanded once and cached on the project.
     """
-    cached = str((project.data.get("image_prompt") or {}).get("prompt") or "").strip()
-    if cached:
-        return cached
+    from . import planner
     description = str(project.data.get("description") or "").strip()
+    digest = planner.scene_prompt_digest(description)
+    cached_obj = project.data.get("image_prompt") or {}
+    cached = str(cached_obj.get("prompt") or "").strip()
+    if cached and (not cached_obj.get("digest") or cached_obj.get("digest") == digest):
+        return cached
     text = ""
     try:
         if job:
             job.say("把场景描述转成英文出图提示词…")
-        # the step config points at the *image* provider, so pick a chat-capable
-        # one explicitly: translation is a text task
-        chat_cfg = {"provider": "openai_chat"}
+        # Pick the first configured chat-capable provider (openai_chat -> vision -> ollama)
         chat_providers = settings.get("providers") or {}
-        if not ((chat_providers.get("openai_chat") or {}).get("base_url")) and                 ((chat_providers.get("vision") or {}).get("base_url")):
+        if (chat_providers.get("openai_chat") or {}).get("api_key"):
+            chat_cfg = {"provider": "openai_chat"}
+        elif (chat_providers.get("vision") or {}).get("api_key"):
             chat_cfg = {"provider": "vision"}
+        else:
+            chat_cfg = {"provider": "ollama"}
         client = llm.make_client(settings, chat_cfg)
         text = client.chat(PROMPT_SYSTEM, description, json_mode=False)
     except Exception as exc:  # noqa: BLE001
@@ -113,7 +118,11 @@ def ensure_image_prompt(project, settings, cfg, job=None) -> str:
     text = text.strip('"\' ').strip()[:600]
     if not text:
         text = description
-    project.data["image_prompt"] = {"prompt": text, "source": "llm" if text != description else "raw"}
+    project.data["image_prompt"] = {
+        "prompt": text,
+        "digest": digest,
+        "source": "llm" if text != description else "raw",
+    }
     project.save()
     return text
 
@@ -187,6 +196,7 @@ def adopt_candidate(project, candidate_id: str) -> dict:
         images.append(record)
         project.data["images"] = images
         project.data["selected_image"] = record
+        project.invalidate_from(1)
         project.save()
         return record
     raise ValueError("找不到这个候选")
@@ -208,12 +218,12 @@ def run_views(project, settings, params, job) -> dict:
     if not ok:
         raise RuntimeError("ComfyUI 不可用：" + why)
     cns = imagegen.controlnets(settings)
-    canny = folder / "_hero_canny.png"
+    hero_stem = Path(hero).stem
+    canny = folder / f"_hero_canny_{hero_stem}.png"
     if cns and (not canny.is_file() or canny.stat().st_size < 1024):
         imagegen.build_canny(hero, canny)
     job.total = len(targets)
     views = list(project.data.get("views") or [])
-    existing = {v.get("label"): v for v in views}
     for label, hint, denoise, strength, mode in targets:
         job.checkpoint()
         job.say(f"生成视图：{label}")
@@ -250,14 +260,14 @@ def run_views(project, settings, params, job) -> dict:
                 )
         except Exception as exc:  # noqa: BLE001
             job.say(f"{label} 失败：{str(exc)[:110]}")
-            views.append({"label": label, "status": "error", "error": str(exc)[:160]})
+            err_rec = {"label": label, "status": "error", "error": str(exc)[:160]}
+            views = [v for v in views if v.get("label") != label] + [err_rec]
             continue
         record = {
             "label": label, "file": project.rel(target), "hint": hint,
             "denoise": denoise, "seconds": round(time.time() - started, 1),
-            "controlnet": cns[0] if cns else "", "status": "done",
+            "controlnet": (cns[0] if (cns and use_control) else ""), "status": "done",
         }
-        existing[label] = record
         views = [v for v in views if v.get("label") != label] + [record]
         job.advance(f"{label} 完成 · {record['seconds']}s")
     project.data["views"] = views
@@ -272,9 +282,13 @@ def generate_texture_set(project, settings, kinds=None, job=None, size: int = 51
     cfg = dict(settings.get("steps", {}).get("1") or {})
     folder = project.dir("textures")
     folder.mkdir(parents=True, exist_ok=True)
+    ok, why = imagegen.ensure_comfy(settings, log=job)
+    if not ok:
+        raise RuntimeError("ComfyUI 不可用，无法生成 SDXL 贴图：" + why)
     PROMPTS = {
         "wood": "seamless tileable wood plank texture, top-down flat lighting, no shadows, high detail, PBR albedo",
         "stone": "seamless tileable rough stone masonry texture, flat even lighting, no shadows, PBR albedo",
+        "plaster": "seamless tileable weathered stucco plaster wall texture, flat even lighting, no shadows, PBR albedo",
         "concrete": "seamless tileable concrete wall texture, flat even lighting, no shadows, PBR albedo",
         "metal": "seamless tileable brushed metal texture, flat even lighting, PBR albedo",
         "sand": "seamless tileable sand ground texture, top-down, flat even lighting, PBR albedo",
@@ -301,4 +315,6 @@ def generate_texture_set(project, settings, kinds=None, job=None, size: int = 51
             written[kind] = str(target)
         except Exception as exc:  # noqa: BLE001
             job(f"纹理 {kind} 失败：{str(exc)[:90]}")
+    if written:
+        (folder / ".sdxl_ready").write_text(str(len(written)), encoding="utf-8")
     return written

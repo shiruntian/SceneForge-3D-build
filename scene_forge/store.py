@@ -24,6 +24,7 @@ import random
 import re
 import shutil
 import string
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -58,11 +59,34 @@ def iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or now()).strftime("%Y-%m-%d %H:%M:%S")
 
 
+_IO_LOCK = threading.RLock()
+
+
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with _IO_LOCK:
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            for attempt in range(12):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 11:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or attempt == 11:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -238,8 +262,10 @@ class Project:
             return True, ""
         if n == 5:
             # parts are optional: a scene may be just the massing models and the
-            # parametric shell, so step 5 must not be locked when step 4 is empty
-            if not self.data.get("models") and not (self.data.get("layout") or {}).get("shell"):
+            # parametric shell(s), so step 5 must not be locked when step 4 is empty
+            lay = self.data.get("layout") or {}
+            has_shell = bool(lay.get("shell") or lay.get("shells"))
+            if not self.data.get("models") and not has_shell and not (self.data.get("hero") or {}).get("file"):
                 return False, "先完成第 3 步模型替换（或至少有一个外壳）"
             return True, ""
         if n == 6:

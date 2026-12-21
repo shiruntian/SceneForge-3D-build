@@ -190,13 +190,21 @@ def _scale(project, manifest, dim, warnings):
         kind = str(obj.get("kind") or "")
         if max(dims or [0]) > 80 and kind not in ("terrain", "dressing"):
             oversized.append(str(obj.get("id")))
-        # a building whose origin sits far above its own height is floating
+        # a building whose origin sits far above its own height is floating.
+    # Only models that actually survived integration count: the hero shell
+    # bakes the chimney/roof/porch, so their planning entries are dropped in
+    # step 5 and must not be reported as floating ghosts.
+    present = {str(o.get("source_id") or o.get("id") or "")
+               for o in (manifest.get("objects") or [])}
     for model in project.data.get("models") or []:
+        mid = str(model.get("id") or "")
+        if mid and mid not in present:
+            continue
         size = [float(v) for v in (model.get("size") or [0, 0, 0])]
         pos = [float(v) for v in (model.get("pos") or [0, 0, 0])]
         if len(size) == 3 and len(pos) == 3 and size[2] > 0.2:
             if pos[2] - size[2] / 2 > 2.0:
-                floating.append(str(model.get("id")))
+                floating.append(mid)
     dim.add("没有超出场地的巨物", not oversized, 0.15, "、".join(oversized[:4]))
     dim.add("没有悬空对象", not floating, 0.10, "、".join(floating[:4]))
     if oversized or floating:
@@ -221,9 +229,15 @@ def _geometry(project, manifest, dim, warnings, blockers):
                     for o in objects)
     dim.add("有街具/围栏等人居细节", street_ok or any(k in labels for k in ("围栏", "路灯", "木箱", "花箱", "踏步")), 0.10)
     models = project.data.get("models") or []
-    placeholders = [m for m in models if str(m.get("provider") or "") in ("procedural", "library")]
+    # Procedural seating, railings and stairs can be finished geometry.
+    # A box standing in for a prop deserves review even if the export succeeded.
+    placeholders = [m for m in models if m.get("provider") == "procedural"
+                    and m.get("prim", "box") == "box" and int(m.get("faces") or 0) <= 6]
     ratio = len(placeholders) / max(1, len(models))
-    dim.add("程序化占位模型 < 60%", ratio < 0.60, 0.15, "%.0f%%" % (ratio * 100))
+    dim.add("待核对的简单方块 < 60%", ratio < 0.60, 0.15, "%.0f%%" % (ratio * 100))
+    if placeholders:
+        labels = "、".join(str(m.get("label") or m.get("id")) for m in placeholders[:5])
+        warnings.append({"code": "SIMPLE_BOX", "message": f"以下模型只有方块轮廓，请按最终机位核对：{labels}"})
     thin = [m for m in models if (m.get("shape") or {}).get("thin")]
     dim.add("没有薄片/浮雕模型", len(thin) <= max(1, len(models) // 10), 0.10,
             "%d 个薄片" % len(thin))
@@ -240,7 +254,7 @@ def _geometry(project, manifest, dim, warnings, blockers):
     if not faces:
         blockers.append({"code": "NO_GEOMETRY", "message": "场景没有可用几何"})
     if thin:
-        warnings.append({"code": "THIN_MESH", "message": "%d 个模型是薄片，建议云端重生成" % len(thin)})
+        warnings.append({"code": "THIN_MESH", "message": "%d 个模型较薄，请检查侧视图和预期厚度" % len(thin)})
 
 
 def _material(project, manifest, glb, dim, warnings):
@@ -258,6 +272,33 @@ def _material(project, manifest, glb, dim, warnings):
         warnings.append({"code": "NO_UV", "message": "超过半数网格没有 UV，贴图会整面采样一个像素"})
 
 
+def _engine_result(engine: dict) -> dict:
+    """Step 6 with launch=False stores the ue_result.json *path* as a string;
+    the scorecard wants the parsed dict. A missing file means UE was never run,
+    which is a legitimate "not imported" state, not a crash.
+    """
+    value = engine.get("result") or {}
+    if isinstance(value, dict):
+        return value
+    path = Path(str(value or ""))
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _step_names(result: dict) -> str:
+    """Unreal writes steps as strings in some versions and as {step: ...}
+    objects in others; accept both."""
+    names = []
+    for item in result.get("steps") or []:
+        names.append(str(item.get("step") or "") if isinstance(item, dict) else str(item))
+    return " ".join(names)
+
+
 def _lighting(project, manifest, dim, warnings):
     cfg = (project.data.get("engine") or {}).get("lighting") or {}
     layout = project.data.get("layout") or {}
@@ -269,8 +310,8 @@ def _lighting(project, manifest, dim, warnings):
     integrated = project.data.get("integrated") or {}
     views = [v for v in (integrated.get("views") or []) if v]
     dim.add("至少 2 个机位预览", len(views) >= 2, 0.20, "%d 张" % len(views))
-    result = (project.data.get("engine") or {}).get("result") or {}
-    steps = " ".join(str(s.get("step") or "") for s in (result.get("steps") or []))
+    result = _engine_result(project.data.get("engine") or {})
+    steps = _step_names(result)
     dim.add("引擎侧有光照/后处理记录", "lighting" in steps and "postprocess" in steps, 0.20)
     cam = layout.get("camera") or {}
     if not (0.8 <= float((cam.get("position") or [0, 0, 0])[2] or 0) <= 12):
@@ -281,16 +322,18 @@ def _engine(project, dim, blockers, warnings):
     engine = project.data.get("engine") or {}
     uproject = str(engine.get("uproject") or "")
     dim.add("生成了 .uproject", bool(uproject) and Path(uproject).is_file(), 0.25)
-    report = engine.get("preflight_report") or {}
+    report = engine.get("preflight_report")
+    if not isinstance(report, dict):
+        report = {}
     dim.add("交付前预检 0 阻断", int(report.get("blockers") or 0) == 0, 0.25,
             "阻断 %d / 提示 %d" % (int(report.get("blockers") or 0), int(report.get("warnings") or 0)))
-    result = engine.get("result") or {}
+    result = _engine_result(engine)
     dim.add("UE 导入成功", bool(result.get("ok")), 0.25, str(result.get("ok")))
     objects = result.get("objects") or []
-    placed = [o for o in objects if o.get("placed", True)]
+    placed = [o for o in objects if isinstance(o, dict) and o.get("placed", True)]
     dim.add("网格全部落位", bool(objects) and len(placed) == len(objects), 0.15,
             "%d/%d" % (len(placed), len(objects)))
-    dim.add("Nanite 已开启", "nanite" in " ".join(str(s.get("step") or "") for s in (result.get("steps") or [])), 0.10)
+    dim.add("Nanite 已开启", "nanite" in _step_names(result), 0.10)
     if int(report.get("blockers") or 0) > 0:
         blockers.append({"code": "PREFLIGHT", "message": "交付预检有 %d 个阻断项" % int(report.get("blockers") or 0)})
     if result and not result.get("ok"):
@@ -333,6 +376,51 @@ def _delivery(project, dim, warnings, blockers):
         warnings.append({"code": "LICENCE_UNKNOWN", "message": "%d 个云端导入模型的商用条款需自行确认" % len(unknown)})
 
 
+def _catalog_cc0_summary(project) -> list[dict]:
+    """Read real license metadata from catalog / species assets used by the project."""
+    out: list[dict] = []
+    try:
+        from . import asset_catalog, asset_presets
+    except Exception:
+        return out
+    seen_providers: dict[str, tuple[str, int]] = {}
+    # Catalog items referenced in parts or catalog_report
+    cat_ids: set[str] = set()
+    for p in project.data.get("parts") or []:
+        if p.get("catalog_id"):
+            cat_ids.add(str(p["catalog_id"]))
+    for m in project.data.get("models") or []:
+        if m.get("catalog_id"):
+            cat_ids.add(str(m["catalog_id"]))
+    for aid in sorted(cat_ids):
+        hit = asset_catalog.lookup(aid)
+        meta = (hit or {}).get("meta") or {}
+        lic = str(meta.get("license") or "")
+        prov = str(meta.get("provider") or meta.get("generator") or "")
+        if lic:
+            key = f"{prov or 'catalog'}|{lic}"
+            prev_lic, cnt = seen_providers.get(key, (lic, 0))
+            seen_providers[key] = (prev_lic, cnt + 1)
+    for sp in asset_presets.names():
+        hit = asset_presets.lookup(sp)
+        meta = (hit or {}).get("meta") or {}
+        if meta.get("provider") == "polyhaven" and meta.get("license"):
+            key = f"polyhaven-species|{meta['license']}"
+            prev_lic, cnt = seen_providers.get(key, (str(meta["license"]), 0))
+            seen_providers[key] = (prev_lic, cnt + 1)
+    for key, (lic, cnt) in sorted(seen_providers.items()):
+        prov = key.split("|", 1)[0]
+        is_cc0 = "cc0" in lic.lower() or lic.lower() == "project" or "mit" in lic.lower()
+        out.append({
+            "asset": f"复用资产库（{prov} · {cnt} 项）",
+            "source": prov,
+            "license": lic,
+            "commercial": is_cc0,
+            "note": "直接读取资产 meta.json 授权信息。" if is_cc0 else "请复核资产授权条款。",
+        })
+    return out
+
+
 # ----------------------------------------------------------------- licences
 def build_licenses(project) -> dict:
     entries = [
@@ -352,11 +440,36 @@ def build_licenses(project) -> dict:
          "license": "MIT", "commercial": True,
          "note": "含 DINOv3 图像编码器与 BiRefNet 抠图模型；分发权重前请分别复核其当期条款。形状与 PBR 贴图由同一模型烘焙，非参考照片投影。"},
     ]
-    imported = [m for m in (project.data.get("models") or []) if str(m.get("source") or "") == "imported"]
-    if imported:
+    entries.extend(_catalog_cc0_summary(project))
+    # Only external/unverified imports belong here: local TRELLIS/Hunyuan/procedural
+    # meshes also carry source=="imported" from Blender's raw_path loader.
+    known_local = {"trellis", "hunyuan", "procedural", "library", "catalog", "polyhaven", "grab3d", "blender-procedural"}
+    cc0_imported = []
+    unknown_imported = []
+    for m in (project.data.get("models") or []):
+        if str(m.get("source") or "") != "imported":
+            continue
+        prov = str(m.get("provider") or "").lower()
+        lic = str(m.get("license") or "").lower()
+        if prov in known_local:
+            if prov in ("polyhaven", "grab3d") or "cc0" in lic:
+                cc0_imported.append(m)
+            continue
+        if "cc0" in lic:
+            cc0_imported.append(m)
+        else:
+            unknown_imported.append(m)
+    if cc0_imported:
         entries.append({
-            "asset": "云端/外部导入模型（%d 个）" % len(imported),
-            "source": "、".join(sorted({str(m.get("provider") or "外部") for m in imported})),
+            "asset": "CC0 外部导入模型（%d 个）" % len(cc0_imported),
+            "source": "、".join(sorted({str(m.get("provider") or "CC0") for m in cc0_imported})),
+            "license": "CC0-1.0", "commercial": True,
+            "note": "CC0 公共领域奉献，可商用且免署名（不含商标与肖像权）。",
+        })
+    if unknown_imported:
+        entries.append({
+            "asset": "云端/外部导入模型（%d 个）" % len(unknown_imported),
+            "source": "、".join(sorted({str(m.get("provider") or "外部") for m in unknown_imported})),
             "license": "未知，需人工确认", "commercial": False,
             "note": "这些模型来自第三方服务或手工导入，SceneForge 无法代为保证商用授权。",
         })
@@ -373,6 +486,11 @@ def run(project, settings: dict | None = None) -> dict:
     integrated = project.data.get("integrated") or {}
     glb_path = project.abs(integrated.get("glb") or "")
     glb = glb_stats(glb_path)
+
+    # Build and attach licences BEFORE _delivery() checks project.data["licenses"]
+    # so the very first audit run does not falsely lose 3 points.
+    licenses = build_licenses(project)
+    project.data["licenses"] = licenses
 
     blockers: list[dict] = []
     warnings: list[dict] = []
@@ -419,8 +537,6 @@ def run(project, settings: dict | None = None) -> dict:
         "stats": stats,
         "actions": actions,
     }
-    licenses = build_licenses(project)
-    project.data["licenses"] = licenses
     project.data["audit"] = {
         "score": score, "grade": grade, "commercial_ready": commercial,
         "blockers": len(blockers), "warnings": len(warnings),
@@ -464,7 +580,8 @@ def _write(project, report: dict, licenses: dict) -> None:
     lines = [
         "# 交付体检报告",
         "",
-        f"- 资产质量：**{report['score']} / 100**（{report['grade']} 级，含阻断项）",
+        f"- 资产质量：**{report['score']} / 100**（{report['grade']} 级，"
+        f"{'含阻断项' if report['blockers'] else '无阻断项'}）",
         f"- 交付状态：**{'通过' if report['commercial_ready'] else '未通过'}**",
         f"- 阻断项：{len(report['blockers'])} · 提示项：{len(report['warnings'])}",
         f"- 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(report['generated_at']))}",

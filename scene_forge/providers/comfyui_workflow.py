@@ -86,7 +86,7 @@ def ui_workflow_to_prompt(ui: dict, object_info: dict,
     prompt: dict[str, Any] = {}
     for node_id, node in nodes.items():
         class_type = node.get("type")
-        if class_type in SKIP_NODES:
+        if class_type in SKIP_NODES or int(node.get("mode") or 0) == 2:
             continue
         if class_type not in object_info:
             raise KeyError(f"node {node_id} ({class_type}) is not registered in ComfyUI")
@@ -138,6 +138,8 @@ def ui_workflow_to_prompt(ui: dict, object_info: dict,
                     take(slots)  # the widget still occupies its slots
             else:
                 taken = take(slots)
+                if not taken and name in optional:
+                    continue
                 value = taken[0] if taken else None
             inputs[name] = value
 

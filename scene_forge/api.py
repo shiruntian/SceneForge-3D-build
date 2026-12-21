@@ -887,6 +887,63 @@ async def auto_run(pid: str, payload: dict = Body(default={})):
     return {"job": job.snapshot()}
 
 
+@app.post("/api/projects/{pid}/models/{mid}/retexture")
+async def retexture_project_model(pid: str, mid: str, payload: dict = Body(default={})):
+    """Apply clean UVs + CC0/custom PBR textures to a project model/part/hero (0 GPU)."""
+    project = _project(pid)
+    settings = _settings()
+    params = {**(payload or {}), "model_id": mid}
+    try:
+        return pipeline.retexture_model(project, settings, params)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+
+
+@app.post("/api/retexture")
+async def retexture_standalone_mesh(payload: dict = Body(...)):
+    """Standalone bare-mesh PBR retexturing for any local GLB/FBX/OBJ/STL file."""
+    settings = _settings()
+    try:
+        return pipeline.retexture_model(None, settings, payload or {})
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+
+
+@app.post("/api/projects/{pid}/export")
+async def export_project_bundle(pid: str, payload: dict = Body(default={})):
+    """Export an integrated scene into a ready-to-use Unity / Godot / WebGL / Universal package."""
+    project = _project(pid)
+    settings = _settings()
+    target = str((payload or {}).get("target") or "universal")
+    try:
+        return pipeline.export_scene_package(project, settings, target=target, params=payload or {})
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+
+
+@app.get("/api/textures/pbr")
+def list_pbr_textures():
+    from . import asset_fetch
+    return asset_fetch.list_pbr_sources()
+
+
+@app.post("/api/textures/fetch-pbr")
+async def fetch_pbr_texture_route(payload: dict = Body(...)):
+    from . import asset_fetch
+    name = str((payload or {}).get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请指定 PBR 贴图名称（如 brick / marble / terracotta）")
+    try:
+        return asset_fetch.fetch_pbr_texture(
+            name,
+            slug=str((payload or {}).get("slug") or "") or None,
+            res=str((payload or {}).get("res") or "1k"),
+            force=bool((payload or {}).get("force", False)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)[:240])
+
+
 @app.post("/api/projects/{pid}/reset/{step}")
 def reset_step(pid: str, step: int):
     project = _project(pid)

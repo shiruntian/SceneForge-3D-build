@@ -169,11 +169,12 @@ def _t_env_status(args: dict) -> dict:
     cat_stats = asset_catalog.stats()
     sp_stats = asset_presets.stats()
     lib_stats = library.stats(settings)
+    pbr_stats = asset_fetch.list_pbr_sources()
     env_entries = config.detect_environment(settings) if probe else []
     ready_map = {e["key"]: {"status": e["status"], "detail": e.get("detail", "")} for e in env_entries}
     recs = []
     if hw["tier"] == "8gb":
-        recs.append("8 GB 显存建议复用资产或直接建模。确有必要时串行生成近景难件，先核对权重和服务状态。")
+        recs.append("8 GB 显存建议优先复用 CC0 资产、程序化风格（含 classical_cn/modern）或事后 PBR 重赋材质（sf_model_retexture）；仅近景难件串行跑 TRELLIS.2（Hunyuan3D 本地纹理已废弃）。")
     if sp_stats.get("missing"):
         recs.append(f"树种库缺 {', '.join(sp_stats['missing'])}（当前 {sp_stats['ready']}/{sp_stats['total']} 就绪）。")
     if probe and ready_map.get("blender", {}).get("status") != "ok":
@@ -185,6 +186,7 @@ def _t_env_status(args: dict) -> dict:
         "environment": ready_map,
         "catalog": {"ready": cat_stats["ready"], "total": cat_stats["total"]},
         "species": {"ready": sp_stats["ready"], "total": sp_stats["total"], "missing": sp_stats["missing"]},
+        "pbr_textures": {"ready": pbr_stats["ready"], "total": pbr_stats["total"]},
         "cache_library": {"entries": lib_stats["entries"], "reuse": lib_stats["reuse"]},
         "recommendations": recs,
     })
@@ -768,9 +770,24 @@ def _t_asset_catalog(args: dict) -> dict:
         return _tool_result({
             "catalog": asset_catalog.stats(),
             "species": asset_presets.stats(),
+            "pbr_textures": asset_fetch.list_pbr_sources(),
             "polyhaven_sources": sorted(asset_fetch.CATALOG_SOURCES),
             "grab3d_sources": sorted(asset_fetch.GRAB3D_SOURCES),
+            "pbr_sources": sorted(asset_fetch.PBR_TEXTURE_SOURCES),
         })
+    if action == "list_pbr":
+        return _tool_result(asset_fetch.list_pbr_sources())
+    if action == "fetch_pbr":
+        pbr_name = str(args.get("pbr_name") or args.get("asset_id") or "").strip()
+        if not pbr_name:
+            raise ValueError("fetch_pbr 必须提供 pbr_name（如 brick / marble / terracotta / wood）")
+        res = asset_fetch.fetch_pbr_texture(
+            pbr_name,
+            slug=str(args.get("slug") or "").strip() or None,
+            res=str(args.get("res") or "1k"),
+            force=bool(args.get("force", False)),
+        )
+        return _tool_result(res)
     if action == "fetch_cc0":
         asset_id = str(args.get("asset_id") or "").strip()
         if not asset_id:
@@ -878,6 +895,27 @@ def _t_model_import(args: dict) -> dict:
     if record["preview"] and project.abs(record["preview"]).is_file():
         imgs.append((f"导入模型预览 {mid}", project.abs(record["preview"])))
     return _tool_result({"model": record}, image_paths=imgs, max_images=1)
+
+
+def _t_model_retexture(args: dict) -> dict:
+    """Apply clean UV + CC0/custom PBR maps + AO wear to any bare mesh (0 GPU, ~3s)."""
+    pid = str(args.get("project_id") or "").strip()
+    project = _load_project(pid) if pid else None
+    settings = _settings()
+    params = {
+        k: args[k]
+        for k in ("model_id", "mesh_path", "material", "uv_mode", "wear", "uv_scale",
+                  "tint", "tint_strength", "roughness", "metallic", "pbr_dir",
+                  "albedo", "normal", "roughness_map", "target_size", "keep_position",
+                  "export_fbx", "out_dir", "id", "label", "fetch_pbr", "pbr_name",
+                  "pbr_slug", "pbr_res")
+        if k in args and args[k] is not None
+    }
+    res = pipeline.retexture_model(project, settings, params)
+    imgs = []
+    if res.get("preview") and Path(res["preview"]).is_file():
+        imgs.append((f"PBR 重赋材质预览 {res.get('id')}", Path(res["preview"])))
+    return _tool_result(res, image_paths=imgs, max_images=1)
 
 
 def _t_single_model_build(args: dict) -> dict:
@@ -1097,6 +1135,11 @@ def _t_step6_deliver(args: dict) -> dict:
             "integrate": (project.data.get("integrated") or {}).get("blend") or "integrated/scene.blend",
         }.get(what, "integrated/scene.blend")
         return _tool_result(blender_mod.open_in_gui(settings, str(project.abs(rel))))
+    if action == "export_package":
+        target = str(args.get("export_target") or args.get("target") or "universal")
+        params = {k: args[k] for k in ("scene_name", "time_of_day") if k in args and args[k] is not None}
+        res = pipeline.export_scene_package(project, settings, target=target, params=params)
+        return _tool_result(res)
     if action in ("prepare_ue", "launch_ue"):
         params = {k: args[k] for k in ("project_name", "time_of_day", "light_intensity",
                                        "fog_density", "fog_color", "roughness") if k in args}
@@ -1107,7 +1150,7 @@ def _t_step6_deliver(args: dict) -> dict:
             total=3, wait=bool(args.get("wait", True)),
         )
         return _tool_result(res)
-    raise ValueError("action 必须是 audit / prepare_ue / launch_ue / refresh_ue / open_blender")
+    raise ValueError("action 必须是 audit / export_package / prepare_ue / launch_ue / refresh_ue / open_blender")
 
 
 # --------------------------------------------------------------- tool schemas
@@ -1383,7 +1426,7 @@ TOOLS: list[dict[str, Any]] = [
                 "delete_object_ids": {"type": "array", "items": {"type": "string"}},
                 "ground": {"type": "object"},
                 "palette": {"type": "array", "items": {"type": "string"}},
-                "style": {"type": "string", "enum": ["rustic", "townhouse", "industrial"]},
+                "style": {"type": "string", "enum": ["rustic", "townhouse", "industrial", "classical_cn", "modern"]},
                 "render_blockout": {"type": "boolean", "default": True},
             },
         },
@@ -1405,7 +1448,7 @@ TOOLS: list[dict[str, Any]] = [
                 "storeys": {"type": "array", "items": {"type": "number"}},
                 "roof": {"type": "string", "enum": ["gable", "flat"]},
                 "roof_rise": {"type": "number"},
-                "style": {"type": "string", "enum": ["rustic", "townhouse", "industrial"]},
+                "style": {"type": "string", "enum": ["rustic", "townhouse", "industrial", "classical_cn", "modern"]},
                 "openings": {"type": "array", "items": {"type": "object"}},
             },
         },
@@ -1440,16 +1483,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "sf_asset_catalog",
-        "description": "检索 192 通用可复用资产库与 7 类树种库，或直接从 Poly Haven / Grab3D 秒级拉取 CC0 可商用模型入库（免 GPU 等待）。",
+        "description": "检索 192 通用可复用资产库、7 类树种库与 Poly Haven CC0 PBR 贴图库；支持秒级拉取 CC0 模型（fetch_cc0）或实拍 PBR 贴图包（list_pbr / fetch_pbr，0 显存占用）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["search", "stats", "fetch_cc0"], "default": "search"},
+                "action": {"type": "string", "enum": ["search", "stats", "fetch_cc0", "list_pbr", "fetch_pbr"], "default": "search"},
                 "query": {"type": "string", "description": "搜索关键词（中英文均可）"},
                 "limit": {"type": "integer", "default": 10},
                 "mesh_only": {"type": "boolean", "default": True},
                 "include_previews": {"type": "boolean", "default": False},
                 "asset_id": {"type": "string", "description": "fetch_cc0 时指定目录 ID 或树种名"},
+                "pbr_name": {"type": "string", "description": "fetch_pbr 时指定 PBR 材质名（如 brick / marble / cobblestone / terracotta / fabric）"},
+                "res": {"type": "string", "enum": ["1k", "2k", "4k"], "default": "1k"},
                 "source": {"type": "string", "enum": ["auto", "polyhaven", "grab3d", "species"], "default": "auto"},
                 "slug": {"type": "string", "description": "可选覆盖源站 slug"},
                 "force": {"type": "boolean", "default": False},
@@ -1486,6 +1531,38 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
         "handler": _t_model_import,
+    },
+    {
+        "name": "sf_model_retexture",
+        "description": "零显存裸模 PBR 上材质（~3 秒）：为任意白模/裸模（工程内 model_id 或任意本地 GLB/FBX/OBJ/STL）自动展开 UV（metric/smart）、绑定内置或 Poly Haven CC0/自定义 PBR 贴图并烘焙 AO 边角磨损，导出自包含 PBR GLB（可选 FBX）与预览图。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "可选：若提供，可传 model_id 直接更新工程内对象/零件/hero"},
+                "model_id": {"type": "string", "description": "工程内对象 ID（如 o01 / p01 / hero）"},
+                "mesh_path": {"type": "string", "description": "独立模式：任意本地裸模绝对路径（.glb/.fbx/.obj/.stl）"},
+                "material": {"type": "string", "default": "stone", "description": "材质预设（stone/wood/metal/plaster/brick/marble/bronze/gold/lacquer/glazed_tile/terracotta/concrete/fabric/water/glass/emissive 等）"},
+                "uv_mode": {"type": "string", "enum": ["metric", "smart", "keep"], "default": "metric", "description": "metric=按米立方投影（建筑/规则体），smart=自动智能展UV（雕塑/有机裸模），keep=保留原UV"},
+                "wear": {"type": "number", "default": 0.75, "description": "AO/曲率做旧磨损强度 0..1"},
+                "uv_scale": {"type": "number", "description": "贴图平铺倍率"},
+                "tint": {"type": "string", "description": "可选 #rrggbb 叠色"},
+                "tint_strength": {"type": "number", "description": "叠色权重 0..1"},
+                "roughness": {"type": "number"},
+                "metallic": {"type": "number"},
+                "pbr_dir": {"type": "string", "description": "可选：含 diff/nor/rough 或 albedo/normal/roughness 的贴图目录"},
+                "albedo": {"type": "string"},
+                "normal": {"type": "string"},
+                "roughness_map": {"type": "string"},
+                "fetch_pbr": {"type": "boolean", "default": False, "description": "本地缺贴图时是否自动从 Poly Haven 拉取对应 CC0 PBR 包"},
+                "pbr_name": {"type": "string"},
+                "pbr_slug": {"type": "string"},
+                "pbr_res": {"type": "string", "enum": ["1k", "2k", "4k"], "default": "1k"},
+                "target_size": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "export_fbx": {"type": "boolean", "default": False},
+                "out_dir": {"type": "string"},
+            },
+        },
+        "handler": _t_model_retexture,
     },
     {
         "name": "sf_single_model_build",
@@ -1574,13 +1651,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "sf_step6_deliver",
-        "description": "第 6 步交付体检与引擎落地：运行 8 维 100 分交付体检（audit）、生成 UE5 工程（prepare_ue）、启动 UE5 自动导入（launch_ue）、刷新导入状态（refresh_ue）或在 Blender GUI 打开工程（open_blender）。",
+        "description": "第 6 步交付体检与多引擎落地：运行 8 维 100 分交付体检（audit）、导出 Unity/Godot/WebGL/Universal 开箱即用交付包（export_package）、生成 UE5 工程（prepare_ue）、启动 UE5 自动导入（launch_ue）、刷新导入状态（refresh_ue）或在 Blender GUI 打开工程（open_blender）。",
         "inputSchema": {
             "type": "object",
             "required": ["project_id", "action"],
             "properties": {
                 "project_id": {"type": "string"},
-                "action": {"type": "string", "enum": ["audit", "prepare_ue", "launch_ue", "refresh_ue", "open_blender"]},
+                "action": {"type": "string", "enum": ["audit", "export_package", "prepare_ue", "launch_ue", "refresh_ue", "open_blender"]},
+                "export_target": {"type": "string", "enum": ["unity", "godot", "webgl", "universal"], "default": "universal", "description": "export_package 时的目标引擎/平台"},
+                "scene_name": {"type": "string"},
                 "what": {"type": "string", "enum": ["blockout", "models", "integrate"], "default": "integrate"},
                 "project_name": {"type": "string"},
                 "time_of_day": {"type": "string", "enum": ["dawn", "noon", "dusk", "night"]},
@@ -1634,10 +1713,10 @@ LAYOUT_SCHEMA_DOC = """# SceneForge 3D Layout Schema (Agent Authoring Guide)
 - Props/Surfaces: `cylinder`, `cone`, `sphere`, `plane`
 
 ## Allowed Materials (`material`)
-`stone`, `wood`, `plaster`, `metal`, `moss`, `sand`, `foliage`, `tile`, `glass`, `snow`, `asphalt`
+`stone`, `wood`, `plaster`, `metal`, `moss`, `sand`, `foliage`, `tile`, `glass`, `snow`, `asphalt`, `brick`, `marble`, `bronze`, `gold`, `lacquer`, `glazed_tile`, `terracotta`, `concrete`, `fabric`, `water`, `emissive`
 
 ## Allowed Architectural Styles (`style`)
-`rustic` (timber frame / village / cabin), `townhouse` (street / stone quoins / dormers), `industrial` (metal ribs / flat parapet / cyberpunk)
+`rustic` (timber frame / village / cabin), `townhouse` (street / stone quoins / dormers), `industrial` (metal ribs / flat parapet / cyberpunk), `classical_cn` (Chinese imperial/traditional: marble xumizuo terrace / vermilion colonnade / dougong / glazed tile flying eaves), `modern` (curtain-wall aluminum mullions / glass bays / cantilevered canopy / skylight parapet)
 
 ## Example Payload for `sf_layout_set`
 ```json

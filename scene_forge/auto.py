@@ -60,7 +60,7 @@ def policy(settings: dict, project) -> dict:
     if tier == "24gb":
         image = {"count": 8, "steps": 28, "ratio": "16:9"}
         models = {"faces": 20000, "octree": 320, "steps": 10}
-        parts = {"limit": 20, "provider": "hunyuan"}
+        parts = {"limit": 20, "provider": "trellis" if (t2_ready or comfy_installed) else "procedural"}
     elif tier == "16gb":
         image = {"count": 6, "steps": 22, "ratio": "16:9"}
         models = {"faces": 14000, "octree": 256, "steps": 8}
@@ -83,7 +83,7 @@ def policy(settings: dict, project) -> dict:
         model_provider = "trellis"
     elif tripo_key:
         model_provider = "tripo"
-    elif hy_ready or hy_dir:
+    elif hy_ready:
         model_provider = "hunyuan"
     else:
         model_provider = "procedural"
@@ -97,10 +97,10 @@ def policy(settings: dict, project) -> dict:
         image_note = "本地占位（ComfyUI 不可用：" + str(image_why)[:60] + "）"
 
     model_note = {
-        "trellis": "3D：TRELLIS.2 原生 PBR（ComfyUI 内烘焙）",
+        "trellis": "3D：TRELLIS.2 原生 PBR（ComfyUI 内烘焙，8 GB 可用）",
         "tripo": "3D：Tripo 云端 PBR",
-        "hunyuan": "3D：Hunyuan3D 本地（纹理不可用，参考色补色）",
-        "procedural": "3D：本地程序化（未配置可用 3D 服务）",
+        "hunyuan": "3D：Hunyuan3D 本地裸模（本地纹理已废弃，由 PBR 材质系统补色）",
+        "procedural": "3D：本地程序化 + CC0 PBR（未启用外部 3D 服务）",
     }[model_provider]
 
     return {

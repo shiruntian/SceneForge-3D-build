@@ -11,11 +11,13 @@ unit-testable and lets the worker batch them into a few meshes.
 A box is {u, w, h, su, sw, sh, kind, label}; *kind* is the material name the
 worker already understands (wood / stone / plaster / metal / glass).
 
-Three styles are supported, chosen from the scene description:
+Five styles are supported, chosen from the scene description:
 
-    rustic     timber frames, shutters, small windows, stone plinth
-    townhouse  tall sash windows, stone lintels, cornices, pilasters, dormers
-    industrial large grid windows, metal frames, flat roof with parapet
+    rustic        timber frames, shutters, small windows, stone plinth
+    townhouse     tall sash windows, stone lintels, cornices, pilasters, dormers
+    industrial    large grid windows, metal frames, flat roof with parapet
+    classical_cn  vermilion colonnade, marble xumizuo terrace, dougong band, glazed tile roof
+    modern        curtain-wall aluminum mullions, large glass bays, cantilevered canopy, skylight parapet
 """
 from __future__ import annotations
 
@@ -23,9 +25,16 @@ import math
 import os
 import random
 
-STYLES = ("rustic", "townhouse", "industrial")
+STYLES = ("rustic", "townhouse", "industrial", "classical_cn", "modern")
 
 STYLE_RULES = [
+    ("classical_cn", ("故宫", "太和殿", "宫殿", "古建", "古建筑", "寺庙", "道观", "牌坊",
+                      "四合院", "亭子", "亭台", "楼阁", "宗祠", "中式", "徽派", "唐风",
+                      "宋风", "明清", "飞檐", "琉璃瓦", "紫禁城", "大殿", "牌楼",
+                      "forbidden city", "pagoda", "chinese temple", "palace")),
+    ("modern", ("玻璃幕墙", "幕墙", "写字楼", "美术馆", "博物馆", "展馆", "商业综合体",
+                "极简建筑", "摩天楼", "办公楼", "现代建筑", "现代展馆", "科技馆", "美术中心",
+                "curtain wall", "modern museum", "skyscraper", "minimalist", "glass tower", "office tower")),
     ("industrial", ("赛博", "工业", "工厂", "仓库", "集装箱", "霓虹", "现代", "未来",
                     "cyber", "industrial", "factory", "warehouse")),
     ("rustic", ("木屋", "村", "农舍", "雪", "山间", "客栈", "酒馆", "古迹", "遗迹",
@@ -98,6 +107,32 @@ def window(style: str, width: float, height: float, wall: float, seed: int = 0) 
     t = max(0.12, float(wall))
     out: list[dict] = []
 
+    if style == "classical_cn":
+        # Chinese classical timber lattice window (直棂窗) in vermilion lacquer with marble sill
+        jamb, frame_kind, depth = 0.09, "lacquer", t + 0.10
+        out += _frame(w, h, jamb, depth, frame_kind, header="lacquer")
+        for frac in (-0.28, 0.0, 0.28):
+            out.append(_box(w * frac, 0.0, h / 2, 0.045, t + 0.06, h, "lacquer", "直棂"))
+        for zf in (0.28, 0.68):
+            out.append(_box(0, 0.0, h * zf, w, t + 0.06, 0.045, "lacquer", "横棂"))
+        out.append(_box(0, -0.04, h / 2, w - 0.05, 0.03, h - 0.05, "glass", "窗纸玻璃"))
+        out += _window_interior(w, h, seed)
+        out.append(_box(0, 0.02, -0.05, w + 2 * jamb + 0.16, t + 0.22, 0.10, "marble", "汉白玉窗台"))
+        out.append(_box(0, 0.04, h + jamb + 0.06, w + 2 * jamb + 0.20, t + 0.14, 0.09, "gold", "窗楣金枋"))
+        return out
+
+    if style == "modern":
+        # Minimalist curtain-wall glazing bay with slender anodized metal mullions
+        jamb, frame_kind, depth = 0.055, "metal", t + 0.06
+        out += _frame(w, h, jamb, depth, frame_kind, header="metal")
+        out.append(_box(0, 0.01, h / 2, 0.04, t + 0.08, h, "metal", "幕墙竖梃"))
+        out.append(_box(0, 0.01, h * 0.72, w, t + 0.06, 0.04, "metal", "幕墙横梁"))
+        out.append(_box(0, -0.03, h / 2, w - 0.03, 0.025, h - 0.03, "glass", "幕墙玻璃"))
+        out += _window_interior(w, h, seed)
+        out.append(_box(0, 0.02, -0.03, w + 2 * jamb + 0.08, t + 0.12, 0.06, "metal", "金属滴水窗台"))
+        out.append(_box(0, 0.01, h + jamb + 0.04, w + 2 * jamb + 0.08, t + 0.10, 0.06, "concrete", "窗上过梁"))
+        return out
+
     if style == "industrial":
         jamb, frame_kind, depth = 0.07, "metal", t + 0.06
         out += _frame(w, h, jamb, depth, frame_kind)
@@ -150,6 +185,41 @@ def door(style: str, width: float, height: float, wall: float, seed: int = 0) ->
     h = max(1.6, float(height))
     t = max(0.12, float(wall))
     out: list[dict] = []
+    if style == "classical_cn":
+        jamb = 0.14
+        depth = t + 0.18
+        for sign in (-1, 1):
+            out.append(_box(sign * (w / 2 + jamb / 2), 0, h / 2, jamb, depth, h + jamb, "lacquer", "朱红门框"))
+        out.append(_box(0, 0, h + jamb / 2, w + 2 * jamb + 0.16, depth + 0.06, jamb + 0.04, "lacquer", "门额枋"))
+        for sign in (-1, 1):
+            out.append(_box(sign * w / 4, 0, h / 2, w / 2 - 0.025, 0.09, h - 0.03, "lacquer", "朱红宫门"))
+            out.append(_box(sign * w * 0.16, 0.06, h * 0.50, 0.11, 0.04, 0.11, "bronze", "铺首衔环"))
+        for zf in (0.28, 0.42, 0.64, 0.78):
+            out.append(_box(0, 0.055, h * zf, w * 0.82, 0.03, 0.045, "gold", "门钉带"))
+        out.append(_box(0, 0.10, 0.08, w + 0.50, 0.42, 0.16, "wood", "木门槛"))
+        out.append(_box(0, 0.44, 0.07, w + 1.0, 0.62, 0.14, "marble", "汉白玉踏步"))
+        out.append(_box(0, 0.92, 0.035, w + 1.3, 0.46, 0.07, "marble", "下层踏步"))
+        out.append(_box(0, 0.18, h + jamb + 0.24, w * 0.78, 0.12, 0.34, "gold", "宫门匾额"))
+        out.append(_box(0, 0.36, h + jamb + 0.48, w + 1.1, 0.84, 0.12, "glazed_tile", "门头琉璃挑檐", pitch=-14.0))
+        for sign in (-1, 1):
+            out.append(_box(sign * (w / 2 + 0.26), 0.24, h + jamb + 0.18, 0.12, 0.44, 0.14, "gold", "门头雀替"))
+        return out
+
+    if style == "modern":
+        jamb = 0.07
+        depth = t + 0.10
+        for sign in (-1, 1):
+            out.append(_box(sign * (w / 2 + jamb / 2), 0, h / 2, jamb, depth, h + jamb, "metal", "幕墙门框"))
+        out.append(_box(0, 0, h + jamb / 2, w + 2 * jamb, depth, jamb, "metal", "门头横梁"))
+        for sign in (-1, 1):
+            out.append(_box(sign * w / 4, -0.01, h / 2, w / 2 - 0.03, 0.035, h - 0.04, "glass", "玻璃门扇"))
+            out.append(_box(sign * 0.08, 0.05, h * 0.48, 0.035, 0.06, 0.72, "metal", "不锈钢拉手"))
+        out.append(_box(0, 0.12, 0.04, w + 0.45, 0.40, 0.08, "concrete", "入口门槛"))
+        out.append(_box(0, 0.46, 0.05, w + 0.90, 0.62, 0.10, "concrete", "入口踏步"))
+        out.append(_box(0, 0.56, h + jamb + 0.14, w + 1.2, 1.16, 0.10, "metal", "悬挑雨篷"))
+        out.append(_box(0, 0.56, h + jamb + 0.07, w + 0.8, 0.16, 0.03, "emissive", "入口灯带"))
+        return out
+
     jamb = 0.13 if style != "industrial" else 0.08
     frame_kind = {"industrial": "metal", "rustic": "wood"}.get(style, "stone")
     depth = t + 0.14
@@ -190,6 +260,17 @@ def door(style: str, width: float, height: float, wall: float, seed: int = 0) ->
 def storey_band(style: str, wall: float) -> list[dict]:
     """Cornice between storeys: two stacked profiles, never one flat strip."""
     t = max(0.12, float(wall))
+    if style == "classical_cn":
+        return [
+            _box(0, 0.04, 0.04, 0.0, t + 0.24, 0.16, "lacquer", "大额枋"),
+            _box(0, 0.10, 0.16, 0.0, t + 0.34, 0.12, "gold", "彩画斗拱带"),
+            _box(0, 0.22, 0.26, 0.0, t + 0.56, 0.10, "glazed_tile", "平座腰檐", pitch=-12.0),
+        ]
+    if style == "modern":
+        return [
+            _box(0, 0.02, 0.02, 0.0, t + 0.12, 0.18, "metal", "铝板层间腰线"),
+            _box(0, 0.01, -0.09, 0.0, t + 0.06, 0.04, "shadow", "层间阴影缝"),
+        ]
     if style == "industrial":
         return [_box(0, 0, 0, 0.0, t + 0.10, 0.10, "metal", "层间泛水")]
     if style == "rustic":
@@ -205,6 +286,26 @@ def storey_band(style: str, wall: float) -> list[dict]:
 
 def plinth(style: str, width: float, depth: float) -> list[dict]:
     """Two-step base so the building does not sit on the ground like a cut box."""
+    if style == "classical_cn":
+        w, d = float(width), float(depth)
+        out = [
+            _box(0, 0, 0.14, w + 1.50, d + 1.50, 0.28, "marble", "须弥座下台基", "foot"),
+            _box(0, 0, 0.36, w + 1.15, d + 1.15, 0.18, "marble", "须弥座束腰", "foot"),
+            _box(0, 0, 0.54, w + 1.28, d + 1.28, 0.18, "marble", "须弥座上枋", "foot"),
+        ]
+        nx = max(3, min(9, int(w / 1.8)))
+        for sy in (-1, 1):
+            y = sy * (d / 2 + 0.56)
+            out.append(_box(0, y, 0.96, w + 1.16, 0.09, 0.09, "marble", "汉白玉寻杖", "foot"))
+            for i in range(nx + 1):
+                x = -(w + 1.0) / 2 + (w + 1.0) * i / nx
+                out.append(_box(x, y, 0.88, 0.12, 0.12, 0.52, "marble", "汉白玉望柱", "foot"))
+        return out
+    if style == "modern":
+        return [
+            _box(0, 0, 0.10, width + 0.42, depth + 0.42, 0.20, "concrete", "现代台基", "foot"),
+            _box(0, 0, 0.22, width + 0.20, depth + 0.20, 0.06, "metal", "踢脚收边", "foot"),
+        ]
     if style == "industrial":
         return [_box(0, 0, 0.10, width + 0.22, depth + 0.22, 0.20, "stone", "基座", "foot")]
     return [
@@ -295,12 +396,65 @@ def _industrial_ribs(width: float, depth: float, height: float, base_z: float) -
     return out
 
 
+def _classical_cn_colonnade(width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Vermilion colonnade, marble bases, architrave and dougong bracket clusters."""
+    w, d, h, bz = float(width), float(depth), max(2.4, float(height)), float(base_z)
+    out: list[dict] = []
+    nbays = max(3, min(7, int(round(w / 2.2)) | 1))
+    for sy in (-1, 1):
+        y = sy * (d / 2 + 0.18)
+        for i in range(nbays + 1):
+            x = -w / 2 + w * i / nbays
+            out.append(_box(x, y, bz + 0.14, 0.42, 0.42, 0.28, "marble", "汉白玉柱础", "foot"))
+            out.append(_box(x, y, bz + h / 2, 0.32, 0.32, h, "lacquer", "朱红檐柱", "foot"))
+            out.append(_box(x, y + sy * 0.12, bz + h - 0.18, 0.46, 0.56, 0.28, "gold", "柱头斗拱", "foot"))
+        out.append(_box(0, y, bz + h - 0.42, w + 0.44, 0.28, 0.26, "lacquer", "额枋", "foot"))
+        out.append(_box(0, y + sy * 0.08, bz + h - 0.12, w + 0.64, 0.36, 0.14, "gold", "平身科斗拱带", "foot"))
+    nside = max(2, min(5, int(round(d / 2.4))))
+    for sx in (-1, 1):
+        x = sx * (w / 2 + 0.18)
+        for j in range(1, nside):
+            y = -d / 2 + d * j / nside
+            out.append(_box(x, y, bz + 0.14, 0.42, 0.42, 0.28, "marble", "汉白玉柱础", "foot"))
+            out.append(_box(x, y, bz + h / 2, 0.32, 0.32, h, "lacquer", "朱红檐柱", "foot"))
+            out.append(_box(x + sx * 0.12, y, bz + h - 0.18, 0.56, 0.46, 0.28, "gold", "柱头斗拱", "foot"))
+        out.append(_box(x, 0, bz + h - 0.42, 0.28, d + 0.44, 0.26, "lacquer", "山面额枋", "foot"))
+    return out
+
+
+def _modern_curtain_fins(width: float, depth: float, height: float, base_z: float) -> list[dict]:
+    """Full-height architectural aluminum mullions and corner fins (modern)."""
+    w, d, h, bz = float(width), float(depth), max(2.4, float(height)), float(base_z)
+    out: list[dict] = []
+    for sy in (-1, 1):
+        n = max(3, int(w / 1.6))
+        for i in range(n + 1):
+            x = -w / 2 + w * i / n
+            out.append(_box(x, sy * (d / 2 + 0.05), bz + h / 2,
+                            0.08, 0.16, h, "metal", "幕墙竖向铝鳍", "foot"))
+    for sx in (-1, 1):
+        n = max(3, int(d / 1.6))
+        for i in range(n + 1):
+            y = -d / 2 + d * i / n
+            out.append(_box(sx * (w / 2 + 0.05), y, bz + h / 2,
+                            0.16, 0.08, h, "metal", "幕墙竖向铝鳍", "foot"))
+    for sy in (-1, 1):
+        out.append(_box(0, sy * (d / 2 + 0.08), bz + h - 0.12, w + 0.32, 0.14, 0.26, "metal", "屋顶铝板压顶", "foot"))
+    for sx in (-1, 1):
+        out.append(_box(sx * (w / 2 + 0.08), 0, bz + h - 0.12, 0.14, d + 0.32, 0.26, "metal", "屋顶铝板压顶", "foot"))
+    return out
+
+
 def pilasters(style: str, width: float, depth: float, height: float, base_z: float) -> list[dict]:
-    """Corner treatment: timber frame, quoin courses or corrugated ribs.
+    """Corner treatment: timber frame, quoin courses, corrugated ribs, colonnade or curtain fins.
 
     This is the one hook the parametric shell calls once with the full building
     dimensions, so the whole facade rhythm is built here rather than per window.
     """
+    if style == "classical_cn":
+        return _classical_cn_colonnade(width, depth, height, base_z)
+    if style == "modern":
+        return _modern_curtain_fins(width, depth, height, base_z)
     if style == "industrial":
         return _industrial_ribs(width, depth, height, base_z)
     if style == "rustic":
@@ -308,7 +462,8 @@ def pilasters(style: str, width: float, depth: float, height: float, base_z: flo
     return _quoins(width, depth, height, base_z)
 
 
-def _roof_tiles(width: float, depth: float, roof_z: float, rise: float) -> list[dict]:
+def _roof_tiles(width: float, depth: float, roof_z: float, rise: float,
+                tile_kind: str | None = None, barge_kind: str = "wood") -> list[dict]:
     """Tile courses as pitched slabs laid on both slopes.
 
     A roof was a single flat prism with a tiled *texture*: from any angle it read
@@ -321,30 +476,24 @@ def _roof_tiles(width: float, depth: float, roof_z: float, rise: float) -> list[
     angle = math.degrees(math.atan2(r, half))
     slope = math.hypot(half, r)
     rows = max(10, min(22, int(round(slope / 0.30))))
+    tkind = tile_kind or os.environ.get("SF_TILE_KIND", "roof")
     out: list[dict] = []
     for sign in (-1, 1):
         for i in range(rows):
             t = (i + 0.5) / rows
             y = sign * half * (1.0 - t)
-            # Each course is a little steeper than the roof plane, so its lower
-            # edge tucks under the previous course and its upper edge stands
-            # proud. Without that offset every slab is coplanar with the next and
-            # the roof renders as one smooth sheet (the bug this replaces).
             z = z0 + r * t + 0.040
             out.append(_box(0, y, z, w + 0.05, slope / rows * 1.06, 0.115,
-                            os.environ.get("SF_TILE_KIND", "roof"), "瓦垄", "foot",
+                            tkind, "瓦垄", "foot",
                             pitch=-sign * (angle + 5.0)))
-            # a dark strip under each course: the shadow line is what survives
-            # at 20 m, where a 5 cm geometric step is sub-pixel
             lip = math.radians(angle + 5.0)
             out.append(_box(0, y + sign * (slope / rows) * 0.53 * math.cos(lip),
                             z - 0.040,
                             w + 0.03, 0.05, 0.028, "shadow", "瓦缝", "foot"))
-    # bargeboards along the gable edges, following the slope
     for sx in (-1, 1):
         for sign in (-1, 1):
             out.append(_box(sx * (w / 2 + 0.06), sign * half * 0.5, z0 + r * 0.5,
-                            0.10, slope * 0.99, 0.26, "wood", "山墙封檐板", "foot",
+                            0.10, slope * 0.99, 0.26, barge_kind, "山墙封檐板", "foot",
                             pitch=-sign * angle))
     return out
 
@@ -352,9 +501,40 @@ def _roof_tiles(width: float, depth: float, roof_z: float, rise: float) -> list[
 # --------------------------------------------------------------------- roof
 def roof_details(style: str, width: float, depth: float, roof_z: float, rise: float,
                  has_gable: bool = True) -> list[dict]:
-    """Eave, fascia, tile courses, ridge and (for the townhouse) a dormer and a chimney."""
+    """Eave, fascia, tile courses, ridge and style-specific crown details."""
     out: list[dict] = []
     w, d = float(width), float(depth)
+    if style == "modern":
+        out.append(_box(0, (d + 0.5) / 2 - 0.12, roof_z + 0.42, w + 0.5, 0.24, 0.56, "concrete", "女儿墙", "foot"))
+        out.append(_box(0, -(d + 0.5) / 2 + 0.12, roof_z + 0.42, w + 0.5, 0.24, 0.56, "concrete", "女儿墙", "foot"))
+        out.append(_box((w + 0.5) / 2 - 0.12, 0, roof_z + 0.42, 0.24, d + 0.5, 0.56, "concrete", "女儿墙", "foot"))
+        out.append(_box(-(w + 0.5) / 2 + 0.12, 0, roof_z + 0.42, 0.24, d + 0.5, 0.56, "concrete", "女儿墙", "foot"))
+        sw, sd = max(1.6, w * 0.46), max(1.4, d * 0.40)
+        out.append(_box(0, 0, roof_z + 0.30, sw + 0.18, sd + 0.18, 0.36, "metal", "采光天窗框", "foot"))
+        out.append(_box(0, 0, roof_z + 0.50, sw, sd, 0.06, "glass", "采光天窗玻璃", "foot"))
+        for i in range(1, 5):
+            y = -d / 2 + d * i / 5
+            out.append(_box(0, y, roof_z + 0.02, w * 0.94, 0.05, 0.03, "metal", "屋面分格缝", "foot"))
+        return out
+
+    if style == "classical_cn":
+        for sign in (-1, 1):
+            out.append(_box(0, sign * (d / 2 + 0.52), roof_z + 0.06, w + 1.8, 0.92, 0.14, "glazed_tile", "琉璃飞檐", "foot",
+                            pitch=sign * 8.0))
+            out.append(_box(0, sign * (d / 2 + 0.46), roof_z - 0.10, w + 1.6, 0.18, 0.16, "lacquer", "椽飞挑檐", "foot"))
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                out.append(_box(sx * (w / 2 + 0.72), sy * (d / 2 + 0.68), roof_z + 0.22,
+                                0.68, 0.68, 0.16, "glazed_tile", "翘角飞檐", "foot", pitch=sy * 16.0))
+                out.append(_box(sx * (w / 2 + 0.88), sy * (d / 2 + 0.82), roof_z + 0.36,
+                                0.24, 0.24, 0.22, "gold", "檐角仙人走兽", "foot"))
+        out += _roof_tiles(w + 0.9, d + 0.7, roof_z, rise, tile_kind="glazed_tile", barge_kind="lacquer")
+        out.append(_box(0, 0, roof_z + rise + 0.08, w + 1.1, 0.34, 0.26, "glazed_tile", "琉璃正脊", "foot"))
+        out.append(_box(0, 0, roof_z + rise + 0.24, w + 1.16, 0.22, 0.10, "gold", "正脊金饰", "foot"))
+        for sx in (-1, 1):
+            out.append(_box(sx * (w / 2 + 0.45), 0, roof_z + rise + 0.42, 0.36, 0.34, 0.56, "gold", "正脊吻兽", "foot"))
+        return out
+
     if not has_gable:
         # flat roof: parapet around the deck, plus membrane seams so the top
         # surface is not one featureless plane seen from above
@@ -508,7 +688,7 @@ def _roof_surface(rise: float, depth: float, offset: float) -> float:
 
 def chimney_stack(style: str, width: float, depth: float, roof_z: float, rise: float) -> list[dict]:
     """A second, smaller stack so rooflines are not perfectly regular."""
-    if style == "industrial":
+    if style in ("industrial", "classical_cn", "modern"):
         return []
     x = -min(width * 0.32, 1.8)
     w_off = depth * 0.16
@@ -521,14 +701,23 @@ def chimney_stack(style: str, width: float, depth: float, roof_z: float, rise: f
     ]
 
 
-
-
-
 def wall_light(style: str, wall: float, width: float = 0.0) -> list[dict]:
     """A lantern beside the door: cheap, and it makes an entrance read at night."""
     t = max(0.12, float(wall))
     # Mount beside the door jamb instead of centred inside the doorway
     u = (max(0.7, float(width)) / 2.0 + 0.30) if float(width or 0.0) > 0.0 else 0.75
+    if style == "classical_cn":
+        return [
+            _box(u, 0.16, 2.48, 0.08, 0.34, 0.08, "lacquer", "宫灯挂臂"),
+            _box(u, 0.30, 2.26, 0.28, 0.28, 0.36, "emissive", "宫灯灯身"),
+            _box(u, 0.30, 2.46, 0.34, 0.34, 0.07, "gold", "宫灯顶盖"),
+            _box(u, 0.30, 2.06, 0.26, 0.26, 0.06, "gold", "宫灯底座"),
+        ]
+    if style == "modern":
+        return [
+            _box(u, 0.05, 2.25, 0.09, 0.10, 0.52, "metal", "极简壁灯壳"),
+            _box(u, 0.10, 2.25, 0.05, 0.03, 0.44, "emissive", "壁灯灯条"),
+        ]
     if style == "industrial":
         return [_box(u, 0.04, 2.35, 0.42, 0.14, 0.10, "metal", "壁灯支架")]
     return [

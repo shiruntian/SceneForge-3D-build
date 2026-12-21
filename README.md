@@ -2,14 +2,14 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](requirements.txt)
-[![MCP Tools](https://img.shields.io/badge/MCP-26%20Multimodal%20Tools-10B981.svg)](scene_forge/mcp_server.py)
+[![MCP Tools](https://img.shields.io/badge/MCP-27%20Multimodal%20Tools-10B981.svg)](scene_forge/mcp_server.py)
 [![Blender 3.6+](https://img.shields.io/badge/Blender-3.6%2B-F5792A.svg)](scene_forge/blender_scripts/sf_core.py)
-[![Unreal Engine 5](https://img.shields.io/badge/Unreal%20Engine-5.x-0E1128.svg)](scene_forge/providers/unreal.py)
+[![Multi-Engine](https://img.shields.io/badge/Engines-UE5%20%7C%20Unity%20%7C%20Godot%20%7C%20WebGL-0E1128.svg)](scene_forge/providers/exporter.py)
 [![8GB VRAM Tested](https://img.shields.io/badge/GPU-8GB%20VRAM%20Tested-76B900.svg)](#显存调度这台机器只有一块-8-gb-卡)
 
-> **Local-first 3D scene & asset pipeline (Blender + TRELLIS.2 / Hunyuan3D / Tripo + Unreal Engine 5) with a zero-dependency multimodal MCP server (26 tools) and Agent Skill — engineered for 8 GB+ GPUs.**
+> **Local-first 3D scene & asset pipeline (Blender + TRELLIS.2 / Tripo + CC0 PBR + UE5 / Unity / Godot / WebGL) with a zero-dependency multimodal MCP server (27 tools) and Agent Skill — engineered for 8 GB+ GPUs.**
 >
-> 把一句场景描述或一组参考资料，按六个可断点、可微调的严格步骤铸成能直接进 **Blender / Unreal Engine 5** 的 3D 场景与单体资产，并原生开放给 **Antigravity、Claude、Cursor、Codex、Gemini CLI** 等多模态 AI 智能体调用与视觉打磨。
+> 把一句场景描述或一组参考资料，按六个可断点、可微调的严格步骤铸成能直接进 **Blender / Unreal Engine 5 / Unity / Godot / WebGL** 的 3D 场景与单体资产，并原生开放给 **Antigravity、Claude、Cursor、Codex、Gemini CLI** 等多模态 AI 智能体调用与视觉打磨。
 
 ![SceneForge 实测融合渲染](docs/img/round15_hero.jpg)
 
@@ -19,11 +19,11 @@
 
 | 维度 | 能力说明 |
 |---|---|
-| **多模态 MCP（零依赖）** | 纯 Python 实现 26 个 `sf_*` 工具（同时支持 Stdio 与 Streamable HTTP `/mcp`），内联回传压缩 JPEG 预览图，让大模型亲眼审图并逐轮打磨。 |
-| **克制的按需 Skill** | 规则建筑、重复构件与远景走代码/参数化外壳（真实门窗洞口、瓦垄、线脚与顶点色老化）；仅近景可见且代码难还原的雕塑/有机难件才按需调用图生 3D。 |
-| **8 GB 显存实战打磨** | 支持本地 TRELLIS.2（原生烘焙 PBR）、Hunyuan3D 与云端 Tripo；串行本地 GPU 锁 + 进程归属保护（不误杀用户外部服务）+ 192 通用资产库与树种库复用。 |
+| **多模态 MCP（零依赖）** | 纯 Python 实现 27 个 `sf_*` 工具（同时支持 Stdio 与 Streamable HTTP `/mcp`），内联回传压缩 JPEG 预览图，让大模型亲眼审图并逐轮打磨。 |
+| **五大参数化建筑风格 & 20+ PBR 材质** | 覆盖 `rustic`（木石村落）、`townhouse`（欧美街区）、`industrial`（工业赛博）、**`classical_cn`（中式古建：汉白玉须弥座/朱红檐柱/斗拱/琉璃飞檐）** 与 **`modern`（现代玻璃幕墙/铝板竖梃/采光天窗）**，并内置砖/汉白玉/青铜/鎏金/大漆/琉璃瓦/陶土/织物/自发光等 20+ 物理校准材质。 |
+| **8 GB 显存实战打磨 & 零显存 PBR 补材质** | 本地 AI 3D 首选 **ComfyUI 原生 TRELLIS.2**（8 GB 显卡原生烘焙 PBR；已废弃 8 GB 跑不动的 Hunyuan3D 本地纹理与畸变正面投影）；新增 **`sf_model_retexture`** 3 秒零显存为任意裸模展 UV + 绑定内置或 Poly Haven CC0 实拍 PBR 贴图（`sf_asset_catalog(action="fetch_pbr")`）。 |
 | **反返工细粒度编辑** | `v2:` 几何签名让移动/旋转保留已完成 3D 网格；`sf_reference_add` 可为单个对象/零件/Hero 绑定实拍图；`rerender` 模式几秒微调镜头、曝光、时段与天空色。 |
-| **工程化交付闭环** | 8 维 100 分交付体检 + 自动生成 `licenses.json` 商用许可清单 + 一键生成带母材质 PBR、Nanite 与光照后处理的 UE5 关卡。 |
+| **多引擎交付闭环** | 8 维 100 分交付体检 + 自动生成 `licenses.json` 商用许可清单 + 一键生成 **UE5 关卡工程**，或通过 `export_package` 导出带自动导入脚本的 **Unity / Godot 4 / WebGL / Universal** 交付包。 |
 
 ---
 

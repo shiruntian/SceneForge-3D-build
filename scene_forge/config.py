@@ -150,7 +150,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
         "hunyuan": {
             "kind": "model3d",
-            "label": "Hunyuan3D 本地",
+            "label": "Hunyuan3D 本地（仅裸模·纹理已废弃）",
             "url": "http://127.0.0.1:8081",
             "steps": 6,
             "octree": 192,
@@ -158,7 +158,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "faces": 30000,
             "texture": False,
             "texture_mode": "material",
-            "enable_tex": True,
+            "enable_tex": False,
+            "deprecated_paint": True,
         },
         "trellis": {
             "kind": "model3d",
@@ -354,12 +355,11 @@ def probe_hunyuan(settings: dict) -> dict:
     if d and Path(d).is_dir():
         if _paint_weights_ready(d):
             info["texture"] = "weights-ok"
-            info["hint"] = "便携版目录存在；paint 权重齐全，但纹理阶段仍需 ~21 GB 显存"
+            info["hint"] = "便携版目录存在；paint 权重齐全，但本地纹理阶段需 ~21 GB 显存，8 GB 显卡已废弃，建议改用 TRELLIS.2 原生 PBR 或事后 PBR 上材质"
         else:
             info["texture"] = "unavailable"
-            info["hint"] = ("便携版目录存在；实测 PBR 纹理不可用（paint 权重未下载完、"
-                            "8 GB 显存不足、纹理依赖 huggingface.co 被网络拦截）。"
-                            "保持「同时生成 PBR 纹理」关闭即可，模型会用参考色 + 程序化 PBR 补色")
+            info["hint"] = ("便携版目录存在；本地 Hunyuan3D 2.1 PBR 纹理已废弃（paint 权重不全、8 GB 显存不足且缺少编译好的光栅化算子）。"
+                            "需要带纹理 AI 模型请改用 TRELLIS.2（ComfyUI 原生 PBR）或云端 Tripo；裸模可用 PBR 贴图重赋材质")
     if url:
         try:
             r = requests.get(url.rstrip("/") + "/", timeout=3)

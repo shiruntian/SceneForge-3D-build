@@ -127,6 +127,30 @@ GRAB3D_SOURCES: dict[str, tuple[str, int]] = {
     "litter": ("trash-bag-pile", 30000),
 }
 
+# Verified Poly Haven CC0 photo-scanned PBR material texture sets (0 GPU needed, ~2s download).
+# Downloaded into assets/textures/pbr/<kind>/<kind>_{diff,nor,rough}.png and automatically
+# picked up by sf_core.pbr_maps(kind) and sf_model_retexture.
+PBR_TEXTURE_SOURCES: dict[str, dict] = {
+    "brick": {"slug": "red_brick", "label": "红砖墙"},
+    "marble": {"slug": "marble_01", "label": "汉白玉 / 大理石"},
+    "cobblestone": {"slug": "cobblestone_floor_02", "label": "鹅卵石/青石铺地"},
+    "terracotta": {"slug": "terracotta_tiles", "label": "陶土砖瓦"},
+    "dark_wood": {"slug": "dark_wood", "label": "深色木板"},
+    "wood": {"slug": "wood_planks", "label": "实木木板"},
+    "concrete": {"slug": "concrete_floor_02", "label": "清水混凝土"},
+    "plaster": {"slug": "plastered_wall", "label": "灰泥抹灰墙"},
+    "stone": {"slug": "stone_wall", "label": "毛石砌体"},
+    "metal": {"slug": "rusty_metal_02", "label": "做旧金属"},
+    "fabric": {"slug": "fabric_pattern_07", "label": "织物布料"},
+    "roof": {"slug": "roof_slates_02", "label": "石板/瓦片屋面"},
+    "sand": {"slug": "sand_01", "label": "细腻沙地"},
+    "bark": {"slug": "bark_brown_02", "label": "粗树皮"},
+    "gravel": {"slug": "gravel_floor", "label": "碎石地面"},
+    "tile": {"slug": "floor_tiles_06", "label": "石材地砖"},
+}
+
+PBR_ROOT = config.APP_ROOT / "assets" / "textures" / "pbr"
+
 
 def _log(msg: str) -> None:
     print("[fetch] " + str(msg), flush=True)
@@ -374,15 +398,148 @@ def fetch_catalog(asset_id: str, slug: str | None = None, res: str = "1k",
     return {"name": asset_id, "status": "built", **meta}
 
 
+def list_pbr_sources() -> dict:
+    """List built-in CC0 PBR texture mappings and whether each set is cached locally."""
+    items = []
+    ready = 0
+    for name, meta in PBR_TEXTURE_SOURCES.items():
+        folder = PBR_ROOT / name
+        has_all = all((folder / f"{name}_{ch}.png").is_file() for ch in ("diff", "nor", "rough"))
+        if has_all:
+            ready += 1
+        items.append({
+            "name": name,
+            "slug": meta["slug"],
+            "label": meta["label"],
+            "ready": has_all,
+            "dir": str(folder) if has_all else "",
+            "source_url": f"https://polyhaven.com/a/{meta['slug']}",
+            "license": "CC0-1.0",
+        })
+    if PBR_ROOT.is_dir():
+        known = set(PBR_TEXTURE_SOURCES)
+        for sub in sorted(PBR_ROOT.iterdir()):
+            if not sub.is_dir() or sub.name in known:
+                continue
+            n = sub.name
+            has_all = all((sub / f"{n}_{ch}.png").is_file() for ch in ("diff", "nor", "rough"))
+            if has_all:
+                ready += 1
+                items.append({
+                    "name": n,
+                    "slug": n,
+                    "label": n,
+                    "ready": True,
+                    "dir": str(sub),
+                    "source_url": "",
+                    "license": "CC0-1.0",
+                })
+    return {"ready": ready, "total": len(items), "pbr_root": str(PBR_ROOT), "items": items}
+
+
+def _pick_ph_map_url(files_json: dict, channel_keys: tuple[str, ...], res: str) -> tuple[str, str]:
+    """Select the best downloadable URL for one Poly Haven texture channel."""
+    for ch in channel_keys:
+        node = files_json.get(ch)
+        if not isinstance(node, dict):
+            continue
+        for r in (res, "1k", "2k"):
+            res_node = node.get(r)
+            if not isinstance(res_node, dict):
+                continue
+            for fmt in ("png", "jpg"):
+                fmt_node = res_node.get(fmt)
+                if isinstance(fmt_node, dict) and fmt_node.get("url"):
+                    return str(fmt_node["url"]), fmt
+    return "", ""
+
+
+def fetch_pbr_texture(name: str, slug: str | None = None, res: str = "1k",
+                      force: bool = False, log=_log) -> dict:
+    """Download a verified Poly Haven CC0 PBR texture set (albedo + normal + roughness).
+
+    Zero GPU required; saves as ``assets/textures/pbr/<name>/<name>_{diff,nor,rough}.png``
+    so both Blender procedural/shell materials and standalone bare-mesh retexturing
+    can use real photo-scanned CC0 PBR immediately.
+    """
+    key = str(name or "").strip().lower()
+    if not key:
+        raise ValueError("请指定 PBR 材质名称（如 brick / marble / wood / terracotta）")
+    info = PBR_TEXTURE_SOURCES.get(key) or {}
+    slug = (slug or info.get("slug") or "").strip()
+    if not slug:
+        raise KeyError(f"未找到 {key} 的 Poly Haven 贴图 slug，请显式传入 slug（如 name:slug）")
+    folder = PBR_ROOT / key
+    out_paths = {ch: folder / f"{key}_{ch}.png" for ch in ("diff", "nor", "rough")}
+    if not force and all(p.is_file() and p.stat().st_size > 1024 for p in out_paths.values()):
+        log(f"PBR {key}: 已缓存，跳过（force=True 可覆盖）")
+        return {
+            "name": key, "slug": slug, "status": "cached", "dir": str(folder),
+            "files": {k: str(v) for k, v in out_paths.items()}, "license": "CC0-1.0",
+        }
+
+    started = time.time()
+    meta_resp = requests.get(f"{API}/files/{slug}", timeout=30)
+    meta_resp.raise_for_status()
+    files_json = meta_resp.json()
+
+    channel_specs = (
+        ("diff", ("Diffuse", "diff", "Albedo", "col")),
+        ("nor", ("nor_gl", "Normal", "nor_dx")),
+        ("rough", ("Rough", "rough", "rough_ao")),
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    work = WORK / f"pbr_{key}"
+    work.mkdir(parents=True, exist_ok=True)
+
+    downloaded: dict[str, str] = {}
+    for ch, keys in channel_specs:
+        url, fmt = _pick_ph_map_url(files_json, keys, res)
+        if not url:
+            raise RuntimeError(f"Poly Haven 贴图 {slug} 缺少 {ch} 通道（{keys}）")
+        tmp_dl = _get(url, work / f"{key}_{ch}.{fmt}")
+        dst = out_paths[ch]
+        if fmt == "png":
+            shutil.copy2(tmp_dl, dst)
+        else:
+            from PIL import Image
+            with Image.open(tmp_dl) as im:
+                im.save(dst, format="PNG")
+        downloaded[ch] = str(dst)
+
+    meta = {
+        "name": key,
+        "label": info.get("label") or key,
+        "provider": "polyhaven",
+        "license": "CC0-1.0",
+        "license_url": "https://polyhaven.com/license",
+        "source_url": f"https://polyhaven.com/a/{slug}",
+        "asset_slug": slug,
+        "resolution": res,
+        "files": downloaded,
+        "seconds": round(time.time() - started, 1),
+        "stored_at": time.time(),
+    }
+    (folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"PBR {key} ({slug}): 下载完成 · {meta['seconds']}s · {res} CC0 → {folder}")
+    return {"status": "built", "dir": str(folder), **meta}
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="从 Poly Haven 抓取 CC0 资产补齐库")
+    ap = argparse.ArgumentParser(description="从 Poly Haven / Grab3D 抓取 CC0 资产与 PBR 贴图补齐库")
     ap.add_argument("--species", default="", help="逗号分隔；可写 name:slug 覆盖映射")
     ap.add_argument("--catalog", default="", help="Poly Haven 通用库资产 id，逗号分隔；可写 id:slug")
     ap.add_argument("--grab3d", default="", help="Grab3D 通用库资产 id，逗号分隔；可写 id:slug")
+    ap.add_argument("--pbr", default="", help="Poly Haven CC0 PBR 贴图名，逗号分隔；可写 name:slug（如 brick,marble）")
     ap.add_argument("--res", default="1k", help="贴图分辨率 1k/2k/4k/8k")
     ap.add_argument("--force", action="store_true", help="覆盖已有条目")
     ap.add_argument("--list", action="store_true", help="打印内置映射")
+    ap.add_argument("--list-pbr", action="store_true", help="打印内置 CC0 PBR 贴图映射与本地缓存状态")
     args = ap.parse_args(argv)
+
+    if args.list_pbr:
+        print(json.dumps(list_pbr_sources(), ensure_ascii=False, indent=2))
+        return 0
 
     if args.list:
         print(json.dumps({
@@ -392,13 +549,21 @@ def main(argv: list[str] | None = None) -> int:
                         for k, v in CATALOG_SOURCES.items()},
             "grab3d": {k: {"slug": v[0], "faces": v[1]}
                        for k, v in GRAB3D_SOURCES.items()},
+            "pbr": PBR_TEXTURE_SOURCES,
         }, ensure_ascii=False, indent=2))
         return 0
-    if not args.species and not args.catalog and not args.grab3d:
+    if not args.species and not args.catalog and not args.grab3d and not args.pbr:
         ap.print_help()
         return 2
 
     failed = 0
+    for part in [p.strip() for p in args.pbr.split(",") if p.strip()]:
+        name, _, slug = part.partition(":")
+        try:
+            fetch_pbr_texture(name.strip(), slug.strip() or None, args.res, args.force)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            _log(f"PBR {name} 失败：{str(exc)[:300]}")
     for part in [p.strip() for p in args.species.split(",") if p.strip()]:
         name, _, slug = part.partition(":")
         try:

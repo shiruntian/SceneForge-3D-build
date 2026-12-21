@@ -20,7 +20,11 @@ PRIMS = {
     "box", "cylinder", "cone", "sphere", "arch", "wall", "blob", "plane",
     "rock", "foliage", "stairs", "rail", "pole", "terrain", "plateau", "ridge", "slope",
 }
-MATERIALS = {"stone", "moss", "wood", "metal", "plaster", "sand", "foliage", "tile", "glass"}
+MATERIALS = {
+    "stone", "moss", "wood", "metal", "plaster", "sand", "foliage", "tile", "glass",
+    "brick", "marble", "bronze", "gold", "lacquer", "glazed_tile", "terracotta",
+    "concrete", "fabric", "water", "emissive",
+}
 
 LAYOUT_SYSTEM = (
     "你是 3D 场景的空间结构规划师。根据场景描述给出可搭建的块面布局（massing）。"
@@ -36,11 +40,11 @@ LAYOUT_SCHEMA = """输出 JSON 结构：
   "camera": {"position": [0, -14, 3.4], "look_at": [0, 8, 2.2], "fov": 48},
   "ground": {"width": 46, "depth": 46, "material": "moss"},
   "metrology": {"horizon": 0.58, "camera_height_m": 1.6},
-  "style": "townhouse|rustic|industrial",
+  "style": "townhouse|rustic|industrial|classical_cn|modern",
   "objects": [
     {"id": "o01", "label": "断裂石墙", "category": "architecture|terrain|foliage|prop|structure",
      "prim": "box|cylinder|cone|sphere|arch|wall|rock|foliage|plane|stairs|rail|pole|terrain|plateau|ridge|slope",
-     "pos": [x, y, z], "size": [宽, 厚, 高], "rot": [0, 0, 偏航角], "material": "stone|moss|wood|metal|plaster|sand|foliage|tile",
+     "pos": [x, y, z], "size": [宽, 厚, 高], "rot": [0, 0, 偏航角], "material": "stone|moss|wood|metal|plaster|sand|foliage|tile|glass|brick|marble|bronze|gold|lacquer|glazed_tile|terracotta|concrete|fabric|water|emissive",
      "detail": "这个物体的外观/材质/破损细节描述，20 字内", "white_block": true}
 其中 pos 是物体中心点坐标（米），地面上的物体 z 应等于 size 高度的一半；尺寸不要超过 25 米。
   ]

@@ -31,7 +31,7 @@ from . import imagegen, resources
 
 PROVIDER_LABELS = {
     "procedural": "本地程序化建模",
-    "hunyuan": "Hunyuan3D 本地",
+    "hunyuan": "Hunyuan3D 本地（仅裸模·纹理已废弃）",
     "tripo": "Tripo 云端",
     "trellis": "TRELLIS.2 本地（ComfyUI 原生 PBR）",
 }

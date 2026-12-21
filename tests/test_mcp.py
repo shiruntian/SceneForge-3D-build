@@ -134,9 +134,10 @@ def test_stdio_end_to_end() -> None:
         # 2. List tools / resources / prompts
         tools = (client.call("tools/list").get("result") or {}).get("tools") or []
         tool_names = {t["name"] for t in tools}
-        check("tools/list exposes all 26 sf_* tools",
-              len(tools) == 26
-              and {"sf_project_brief", "sf_reference_add", "sf_layout_set", "sf_single_model_build"}.issubset(tool_names))
+        check("tools/list exposes all 27 sf_* tools",
+              len(tools) == 27
+              and {"sf_project_brief", "sf_reference_add", "sf_layout_set",
+                   "sf_single_model_build", "sf_model_retexture"}.issubset(tool_names))
 
         resources_list = (client.call("resources/list").get("result") or {}).get("resources") or []
         check("resources/list exposes 3 resources", len(resources_list) == 3)
@@ -253,6 +254,10 @@ def test_stdio_end_to_end() -> None:
         check("sf_asset_catalog finds ready bench",
               bool(cat_data.get("results")) and cat_data["results"][0]["passes_threshold"] and cat_data["results"][0]["ready"])
 
+        pbr_cat, _ = client.tool("sf_asset_catalog", {"action": "list_pbr"})
+        check("sf_asset_catalog list_pbr exposes CC0 PBR texture sets",
+              pbr_cat.get("total", 0) >= 16 and pbr_cat.get("ready", 0) >= 1)
+
         # 7. Step 3: procedural + bespoke reference guard (o03 has a dedicated detail ref so it must NOT be silently replaced by catalog!)
         s3_data, _ = client.tool("sf_step3_build", {"project_id": pid, "provider": "procedural", "hero": False, "use_catalog": True, "wait": True})
         st_after_s3, _ = client.tool("sf_project_status", {"project_id": pid})
@@ -297,13 +302,29 @@ def test_stdio_end_to_end() -> None:
         check("sf_step5_integrate rerender produces fast polish preview",
               bool(rr_data.get("preview")) and len(rr_imgs) == 1)
 
-        # 11. Step 6: visual inspect + audit
+        # 11. Step 6: visual inspect + audit + multi-engine export_package (Unity / Godot / WebGL)
         vis_data, vis_imgs = client.tool("sf_inspect_visual", {"project_id": pid, "target": "integrated"})
         check("sf_inspect_visual returns integrated images", vis_data.get("found", 0) >= 1 and len(vis_imgs) >= 1)
 
         aud_data, _ = client.tool("sf_step6_deliver", {"project_id": pid, "action": "audit"})
         check("sf_step6_deliver audit scores & generates licenses on first run",
               isinstance(aud_data.get("score"), (int, float)) and aud_data["score"] > 50)
+
+        exp_godot, _ = client.tool("sf_step6_deliver", {
+            "project_id": pid, "action": "export_package", "export_target": "godot",
+        })
+        check("sf_step6_deliver export_package builds Godot 4 bundle",
+              exp_godot.get("ok") is True and Path(exp_godot.get("entry_script", "")).is_file()
+              and Path(exp_godot.get("glb", "")).is_file())
+
+        # 11b. Standalone zero-GPU bare-mesh PBR retexturing via real Blender!
+        rt_data, rt_imgs = client.tool("sf_model_retexture", {
+            "project_id": pid, "model_id": "o03", "material": "lacquer",
+            "uv_mode": "smart", "wear": 0.65,
+        })
+        check("sf_model_retexture applies UV + PBR + AO wear and returns inline preview",
+              rt_data.get("ok") is True and Path(rt_data.get("glb", "")).is_file()
+              and rt_data.get("material") == "lacquer" and len(rt_imgs) == 1)
 
         # 12. Dedicated single-model workshop (instant catalog reuse)
         sm_out = tmp_dir / "single_bench"
@@ -358,7 +379,7 @@ def test_http_and_rest_routes() -> None:
                 time.sleep(0.15)
         info = requests.get(base + "/mcp", timeout=5).json()
         check("GET /mcp returns streamable-http server info",
-              info.get("name") == "sceneforge-mcp" and info.get("tools") == 26)
+              info.get("name") == "sceneforge-mcp" and info.get("tools") == 27)
 
         rpc = requests.post(
             base + "/mcp",
@@ -381,6 +402,9 @@ def test_http_and_rest_routes() -> None:
 
         sp = requests.get(base + "/api/species", timeout=5).json()
         check("GET /api/species returns species inventory", sp.get("ready", 0) >= 6)
+
+        pbr = requests.get(base + "/api/textures/pbr", timeout=5).json()
+        check("GET /api/textures/pbr returns CC0 PBR texture inventory", pbr.get("total", 0) >= 16)
     finally:
         server.should_exit = True
         th.join(timeout=5)

@@ -42,7 +42,7 @@ const PROVIDER_LABEL = {
   none: "本地规则布局",
   vision: "视觉模型（读场景图）",
   procedural: "本地程序化建模",
-  hunyuan: "Hunyuan3D 本地",
+  hunyuan: "Hunyuan3D 本地（仅裸模·纹理已废弃）",
   trellis: "TRELLIS.2 本地（原生 PBR）",
   tripo: "Tripo 云端",
   unreal: "Unreal Engine",
@@ -1982,18 +1982,15 @@ function openSettings() {
             '<div class="field"><label>重网格分辨率</label><input class="input" type="number" min="32" max="1024" data-provider="trellis" data-key="remesh" value="' + esc((s.providers.trellis || {}).remesh ?? 256) + '"></div>' +
             '<div class="field"><label>法线贴图</label><input class="input" type="number" min="64" max="2048" data-provider="trellis" data-key="normal_map" value="' + esc((s.providers.trellis || {}).normal_map ?? 1024) + '"></div>' +
             '<div class="small muted">ComfyUI 0.41 原生实现：形状与 PBR 贴图由同一模型烘焙，不存在照片投影错位。5 个 int8 权重共约 9 GB，8 GB 卡实测峰值 7654 MiB，单件约 5–20 分钟（首次冷启动更久）；权重缺失或服务未启动时自动回退程序化建模。</div></div>' +
-          '<div class="provider-block"><div class="pb-head"><b>3D 生成 · Hunyuan3D</b>' + envStatusPill(env.hunyuan) + '</div>' +
+          '<div class="provider-block"><div class="pb-head"><b>3D 生成 · Hunyuan3D（仅裸模·纹理已废弃）</b>' + envStatusPill(env.hunyuan) + '</div>' +
+            '<div class="field"><label>服务地址</label><input class="input" data-env-field="hunyuan_url" value="' + esc(s.env.hunyuan_url) + '"></div>' +
             '<div class="field"><label>采样步数</label><input class="input" type="number" min="1" max="20" data-provider="hunyuan" data-key="steps" value="' + esc((s.providers.hunyuan || {}).steps ?? 5) + '"></div>' +
             '<div class="field"><label>Octree 精度</label><input class="input" type="number" min="64" max="512" data-provider="hunyuan" data-key="octree" value="' + esc((s.providers.hunyuan || {}).octree ?? 128) + '"></div>' +
-            '<div class="field"><label><input type="checkbox" data-provider="hunyuan" data-key="texture" ' + ((s.providers.hunyuan || {}).texture ? 'checked' : '') + '> 同时生成 PBR 纹理（本机实测不可用，已默认关闭）</label></div>' +
-            '<div class="small muted">实测：纹理阶段还需 ~3 GB 权重与 ~21 GB 显存，8 GB 卡会退回裸网格并空等约 11 分钟；现在会预检后自动跳过，改用参考色 + 程序化 PBR 补色。模型自带贴图会原样保留，不再把参考照片正面投影到几何上。</div></div>' +
+            '<div class="small muted">说明：Hunyuan3D 2.1 本地 PBR 纹理需 ~21 GB 显存与编译光栅化算子，在 8 GB 显卡已废弃（强制仅出裸模）。需要原生纹理请直接使用 <b>TRELLIS.2</b> 或 <b>Tripo 云端</b>，裸模可通过 PBR 材质重赋工具（<code>sf_model_retexture</code>）快速赋予 CC0 PBR 贴图。</div></div>' +
           '<div class="provider-block"><div class="pb-head"><b>Tripo 云端 3D</b>' + envStatusPill(env.tripo) + '</div>' +
             '<div class="field"><label>API Key</label><input class="input" type="password" data-env-field="tripo_key" value="' + esc(s.env.tripo_key) + '"></div>' +
             '<div class="field"><label>Base URL</label><input class="input" data-provider="tripo" data-key="base_url" value="' + esc(s.providers.tripo.base_url) + '"></div>' +
-            '<div class="small muted">仿 Tripo 流程：上传参考图 → 建任务 → 轮询 → 下载 glb → 3d-pipeline 加工。</div></div>' +
-          '<div class="provider-block"><div class="pb-head"><b>Hunyuan3D 本地</b>' + envStatusPill(env.hunyuan) + '</div>' +
-            '<div class="field"><label>服务地址</label><input class="input" data-env-field="hunyuan_url" value="' + esc(s.env.hunyuan_url) + '"></div>' +
-            '<div class="small muted">启动 Hunyuan3D 便携版里的「6-启动_API服务模式_带纹理功能.bat」后可用。</div></div>' +
+            '<div class="small muted">云端图生 PBR 模型：上传参考图 → 建任务 → 轮询 → 下载带完整贴图 GLB。</div></div>' +
         "</div>" +
         '<div class="section-label">每步默认模型</div>' +
         '<div class="env-table">' +

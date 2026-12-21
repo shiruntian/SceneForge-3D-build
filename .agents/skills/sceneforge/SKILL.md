@@ -22,8 +22,8 @@ description: Use SceneForge (铸景) for an explicitly requested SceneForge oper
 ## 场景及已有工程
 
 - 已有工程先读 `sf_project_status` 和相关的 `sf_inspect_visual`。只需要单个资产时无需创建场景。新场景用 `sf_project_create`、`sf_project_brief` 保存关键要求，`sf_reference_add` 导入主图、布局图或细节图。
-- 读取 `sceneforge://layout-schema`，按米制、Z 向上、物体中心坐标和角度制写 `sf_layout_set`。用白模检查尺度和构图，先通过 `sf_layout_patch`、`sf_shell_patch`、`sf_camera_set` 修正。
-- 用 `sf_preflight` 核对缺件和成本，传与 `sf_step3_build` 一致的生成器及对象范围。默认程序化建模、关闭 AI 主建筑。需要按图精建的单件用 `sf_reference_add(role="detail", target_object_id="o03", ...)` 绑定，再指定 `provider="trellis", model_ids=["o03"], hero=false, wait=false`。必要时用 `sf_model_import` 导入外部资产。零件用 `sf_step4_parts` 局部处理。
-- 用 `sf_step5_integrate` 融合，检查多视角图。只改机位或光线用 `mode="rerender"`。用 `sf_step6_deliver(action="audit")` 检查交付项，按要求输出 GLB、FBX、Blend 或 UE 工程。核实实际文件、许可和待解决的问题。
+- 读取 `sceneforge://layout-schema`，按米制、Z 向上、物体中心坐标和角度制写 `sf_layout_set`（建筑外壳支持 `rustic` / `townhouse` / `industrial` / `classical_cn` / `modern` 与 20+ PBR 材质预设）。用白模检查尺度和构图，先通过 `sf_layout_patch`、`sf_shell_patch`、`sf_camera_set` 修正。
+- 用 `sf_preflight` 核对缺件和成本，传与 `sf_step3_build` 一致的生成器及对象范围。默认程序化建模、关闭 AI 主建筑。需要按图精建的单件用 `sf_reference_add(role="detail", target_object_id="o03", ...)` 绑定，再指定 `provider="trellis", model_ids=["o03"], hero=false, wait=false`（8 GB 显存下 Hunyuan3D 本地纹理已废弃，勿启用）。任意裸模可用 `sf_model_retexture` 零显存秒级展 UV + 绑定内置或 Poly Haven CC0 PBR 贴图（可先用 `sf_asset_catalog(action="fetch_pbr")` 拉取），必要时用 `sf_model_import` 导入外部资产。零件用 `sf_step4_parts` 局部处理。
+- 用 `sf_step5_integrate` 融合，检查多视角图。只改机位或光线用 `mode="rerender"`。用 `sf_step6_deliver(action="audit")` 检查交付项，按要求输出 UE 工程（`prepare_ue`）、或用 `export_package` 一键打包 Unity / Godot / WebGL / Universal 交付包。核实实际文件、许可和待解决的问题。
 
 工具名、参数和示例见 [MCP 速查](references/mcp-tools.md)。面数预算与精修建议见 [建模选型](references/roi-playbook.md)。若宿主暂未挂载工具，可用已运行的本地工作台 `http://127.0.0.1:8770/mcp` 或从仓库根目录以 `python -m scene_forge.mcp_server` 建立持久 stdio 会话。

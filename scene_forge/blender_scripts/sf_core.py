@@ -85,6 +85,19 @@ MATERIAL_RGB = {
     "water": (0.10, 0.26, 0.34),
     "grass": (0.26, 0.40, 0.22),
     "asphalt": (0.24, 0.24, 0.25),
+    "roof": (0.26, 0.27, 0.29),
+    "snow": (0.90, 0.92, 0.95),
+    "shadow": (0.04, 0.04, 0.05),
+    "brick": (0.48, 0.21, 0.16),
+    "marble": (0.86, 0.85, 0.82),
+    "bronze": (0.32, 0.25, 0.16),
+    "gold": (0.82, 0.64, 0.22),
+    "lacquer": (0.46, 0.09, 0.08),
+    "glazed_tile": (0.76, 0.56, 0.14),
+    "terracotta": (0.58, 0.29, 0.19),
+    "concrete": (0.56, 0.57, 0.56),
+    "fabric": (0.48, 0.34, 0.26),
+    "emissive": (1.0, 0.78, 0.45),
 }
 
 MATERIAL_ROUGH = {
@@ -96,6 +109,31 @@ MATERIAL_ROUGH = {
     "sand": 1.0,
     "foliage": 0.95,
     "tile": 0.55,
+    "roof": 0.68,
+    "snow": 0.82,
+    "shadow": 0.98,
+    "brick": 0.86,
+    "marble": 0.28,
+    "bronze": 0.36,
+    "gold": 0.22,
+    "lacquer": 0.24,
+    "glazed_tile": 0.18,
+    "terracotta": 0.76,
+    "concrete": 0.82,
+    "fabric": 0.92,
+    "emissive": 0.25,
+}
+
+MATERIAL_METALLIC = {
+    "metal": 0.65,
+    "bronze": 0.88,
+    "gold": 0.95,
+}
+
+MATERIAL_COAT = {
+    "marble": 0.25,
+    "lacquer": 0.65,
+    "glazed_tile": 0.78,
 }
 
 
@@ -212,7 +250,9 @@ def load_texture(texture_dir, kind):
 
 NOISE_SCALE = {
     "wood": 26.0, "stone": 11.0, "concrete": 8.0, "metal": 60.0,
-    "glass": 5.0, "sand": 34.0, "moss": 18.0, "foliage": 22.0, "fabric": 40.0,
+    "glass": 5.0, "sand": 34.0, "moss": 18.0, "foliage": 22.0, "fabric": 44.0,
+    "brick": 14.0, "marble": 6.5, "bronze": 48.0, "gold": 55.0,
+    "lacquer": 32.0, "glazed_tile": 18.0, "terracotta": 16.0, "shadow": 12.0,
 }
 
 
@@ -262,27 +302,74 @@ PBR_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.
 PBR_FOLDER = {
     "plaster": "plaster", "stone": "concrete", "concrete": "concrete", "wood": "wood",
     "roof": "roof", "metal": "metal", "snow": "snow", "tile": "concrete", "glass": "",
-    "sand": "", "moss": "", "foliage": "",
+    "sand": "", "moss": "", "foliage": "", "shadow": "", "emissive": "",
+    "brick": "concrete", "marble": "plaster", "bronze": "metal", "gold": "metal",
+    "lacquer": "wood", "glazed_tile": "roof", "terracotta": "plaster", "fabric": "",
 }
-PBR_TILE_M = {"plaster": 3.0, "concrete": 2.5, "wood": 1.5, "roof": 1.2, "metal": 1.0, "snow": 13.0}
+PBR_TILE_M = {
+    "plaster": 3.0, "concrete": 2.5, "wood": 1.5, "roof": 1.2, "metal": 1.0, "snow": 13.0,
+    "brick": 1.8, "marble": 2.2, "bronze": 1.0, "gold": 1.0, "lacquer": 1.6,
+    "glazed_tile": 1.0, "terracotta": 1.8, "fabric": 0.8,
+}
 # per-kind tiling warp: large outdoor surfaces need the most break-up
-PBR_WARP_SCALE = {"snow": 0.35, "concrete": 0.5, "stone": 0.5, "plaster": 0.8, "roof": 1.6}
-PBR_WARP_AMOUNT = {"snow": 0.16, "concrete": 0.1, "stone": 0.1, "plaster": 0.04, "roof": 0.03}
+PBR_WARP_SCALE = {"snow": 0.35, "concrete": 0.5, "stone": 0.5, "plaster": 0.8, "roof": 1.6, "marble": 0.6}
+PBR_WARP_AMOUNT = {"snow": 0.16, "concrete": 0.1, "stone": 0.1, "plaster": 0.04, "roof": 0.03, "marble": 0.03}
 
 
-def pbr_maps(kind: str) -> tuple[str, str, str] | None:
-    """Real CC0 PBR sets (Poly Haven) beat any procedural noise for looks, and
-    object-space mapping means no UV unwrap is needed."""
-    folder = PBR_FOLDER.get(kind or "", "")
+def _find_pbr_in_dir(base: str, stem: str = "") -> tuple[str, str, str] | None:
+    """Locate (diff, nor, rough) image files inside a PBR texture directory."""
+    if not base or not os.path.isdir(base):
+        return None
+    candidates = []
+    if stem:
+        candidates.append((f"{stem}_diff", f"{stem}_nor", f"{stem}_rough"))
+    folder_name = os.path.basename(os.path.normpath(base))
+    if folder_name and folder_name != stem:
+        candidates.append((f"{folder_name}_diff", f"{folder_name}_nor", f"{folder_name}_rough"))
+    candidates.extend([
+        ("albedo", "normal", "roughness"),
+        ("diff", "nor", "rough"),
+        ("diffuse", "normal", "roughness"),
+    ])
+    for d_stem, n_stem, r_stem in candidates:
+        found = []
+        for s in (d_stem, n_stem, r_stem):
+            hit = None
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                p = os.path.join(base, s + ext)
+                if os.path.isfile(p):
+                    hit = p
+                    break
+            if not hit:
+                break
+            found.append(hit)
+        if len(found) == 3:
+            return (found[0], found[1], found[2])
+    return None
+
+
+def pbr_maps(kind: str, custom_dir: str | None = None) -> tuple[str, str, str] | None:
+    """Real CC0 PBR sets (Poly Haven) beat any procedural noise for looks.
+
+    Lookup order:
+      1. Explicit custom PBR directory (for standalone retexturing)
+      2. Dedicated downloaded PBR folder ``assets/textures/pbr/<kind>/``
+      3. Built-in fallback folder mapped in ``PBR_FOLDER``
+    """
+    if custom_dir:
+        hit = _find_pbr_in_dir(str(custom_dir))
+        if hit:
+            return hit
+    k = str(kind or "").strip().lower()
+    if not k:
+        return None
+    direct = _find_pbr_in_dir(os.path.join(PBR_ROOT, k), k)
+    if direct:
+        return direct
+    folder = PBR_FOLDER.get(k, "")
     if not folder:
         return None
-    base = os.path.join(PBR_ROOT, folder)
-    paths = (
-        os.path.join(base, f"{folder}_diff.png"),
-        os.path.join(base, f"{folder}_nor.png"),
-        os.path.join(base, f"{folder}_rough.png"),
-    )
-    return paths if all(os.path.isfile(p) for p in paths) else None
+    return _find_pbr_in_dir(os.path.join(PBR_ROOT, folder), folder)
 
 
 def ensure_metric_uv(obj, cube_size=1.0):
@@ -311,8 +398,9 @@ def ensure_metric_uv(obj, cube_size=1.0):
         return False
 
 
-def apply_pbr(mat, kind: str, tint=None) -> bool:
-    maps = pbr_maps(kind)
+def apply_pbr(mat, kind: str, tint=None, custom_dir: str | None = None,
+              uv_scale: float | None = None, tint_strength: float | None = None) -> bool:
+    maps = pbr_maps(kind, custom_dir=custom_dir)
     if not maps:
         return False
     try:
@@ -326,7 +414,9 @@ def apply_pbr(mat, kind: str, tint=None) -> bool:
         rough = bpy.data.images.load(maps[2], check_existing=True)
         coord = nodes.new("ShaderNodeTexCoord")
         mapping = nodes.new("ShaderNodeMapping")
-        scale = 1.0 / float(PBR_TILE_M.get(kind, 2.0))
+        scale = float(uv_scale) if (uv_scale is not None and float(uv_scale) > 0) else (
+            1.0 / float(PBR_TILE_M.get(kind, 2.0))
+        )
         mapping.inputs["Scale"].default_value = (scale, scale, scale)
         # a low-frequency warp hides the grid that plain tiling leaves on large
         # surfaces such as a snow field or a concrete floor
@@ -358,9 +448,12 @@ def apply_pbr(mat, kind: str, tint=None) -> bool:
             mix = nodes.new("ShaderNodeMixRGB")
             mix.blend_type = "MULTIPLY"
             # 0.45 left the raw scan in charge, so timber joinery came out bright
-            # orange next to pale plaster. Joinery and metalwork take the kind's
-            # own tone almost fully; masonry keeps the scan's detail.
-            mix.inputs["Fac"].default_value = 0.88 if str(kind) in ("wood", "metal", "roof") else 0.5
+            # orange next to pale plaster. Joinery, lacquer, metalwork and glazed tiles
+            # take the kind's own tone strongly; masonry keeps the scan's detail.
+            default_fac = 0.88 if str(kind) in (
+                "wood", "metal", "roof", "lacquer", "glazed_tile", "bronze", "gold", "brick", "terracotta"
+            ) else 0.5
+            mix.inputs["Fac"].default_value = float(default_fac if tint_strength is None else tint_strength)
             mix.inputs["Color2"].default_value = (tint[0], tint[1], tint[2], 1.0)
             mix.location = (-300, 200)
             links.new(tex.outputs["Color"], mix.inputs["Color1"])
@@ -373,7 +466,18 @@ def apply_pbr(mat, kind: str, tint=None) -> bool:
         rtex.image.colorspace_settings.name = "Non-Color"
         rtex.location = (-520, -60)
         links.new(mapping.outputs["Vector"], rtex.inputs["Vector"])
-        links.new(rtex.outputs["Color"], bsdf.inputs["Roughness"])
+        # For glossy presets (lacquer / glazed_tile / marble / gold), clamp roughness
+        # toward the material's target range so scanned rough maps don't turn glaze chalky.
+        target_rough = MATERIAL_ROUGH.get(str(kind))
+        if target_rough is not None and target_rough <= 0.38:
+            rramp = nodes.new("ShaderNodeMapRange")
+            rramp.location = (-280, -60)
+            rramp.inputs["To Min"].default_value = max(0.06, target_rough - 0.10)
+            rramp.inputs["To Max"].default_value = min(0.65, target_rough + 0.16)
+            links.new(rtex.outputs["Color"], rramp.inputs["Value"])
+            links.new(rramp.outputs["Result"], bsdf.inputs["Roughness"])
+        else:
+            links.new(rtex.outputs["Color"], bsdf.inputs["Roughness"])
 
         ntex = nodes.new("ShaderNodeTexImage")
         ntex.image = nor
@@ -537,9 +641,17 @@ def _build_material(kind, texture_dir=None, name_prefix="SF", role="trim"):
     the PBR and fallback-texture paths, and a link made earlier is simply replaced.
     """
     mat = _build_material_nodes(kind, texture_dir, name_prefix, role)
-    if mat is not None and str(kind) not in ("glass", "water"):
+    if mat is not None and str(kind) not in ("glass", "water", "emissive", "shadow"):
         _add_vertex_wear(mat)
     return mat
+
+
+def _set_bsdf_input(bsdf, names, value):
+    for n in names:
+        if n in bsdf.inputs:
+            bsdf.inputs[n].default_value = value
+            return True
+    return False
 
 
 def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim"):
@@ -554,19 +666,27 @@ def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim")
         bsdf = nodes.new("ShaderNodeBsdfPrincipled")
         out = nodes.get("Material Output") or nodes.new("ShaderNodeOutputMaterial")
         links.new(bsdf.outputs[0], out.inputs[0])
+    if kind == "emissive":
+        bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.25
+        _set_bsdf_input(bsdf, ("Emission Color", "Emission"), (*rgb, 1.0))
+        _set_bsdf_input(bsdf, ("Emission Strength",), 4.5)
+        mat.diffuse_color = (*rgb, 1.0)
+        return mat
+    if kind == "shadow":
+        bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.98
+        _set_bsdf_input(bsdf, ("Specular IOR Level", "Specular"), 0.02)
+        mat.diffuse_color = (*rgb, 1.0)
+        return mat
     if kind == "water":
         # still water: dark teal base, very low roughness so it catches the sky;
         # no texture folder exists for water, so this branch bypasses PBR maps
         bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
         bsdf.inputs["Roughness"].default_value = 0.05
-        if "Metallic" in bsdf.inputs:
-            bsdf.inputs["Metallic"].default_value = 0.0
-        if "Specular IOR Level" in bsdf.inputs:
-            bsdf.inputs["Specular IOR Level"].default_value = 0.85
-        elif "Specular" in bsdf.inputs:
-            bsdf.inputs["Specular"].default_value = 0.85
-        if "IOR" in bsdf.inputs:
-            bsdf.inputs["IOR"].default_value = 1.33
+        _set_bsdf_input(bsdf, ("Metallic",), 0.0)
+        _set_bsdf_input(bsdf, ("Specular IOR Level", "Specular"), 0.85)
+        _set_bsdf_input(bsdf, ("IOR",), 1.33)
         mat.diffuse_color = (*rgb, 1.0)
         return mat
     if kind == "glass":
@@ -574,10 +694,8 @@ def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim")
         # exactly what the boolean cut is supposed to avoid
         bsdf.inputs["Base Color"].default_value = (0.62, 0.74, 0.8, 1.0)
         bsdf.inputs["Roughness"].default_value = 0.06
-        if "Alpha" in bsdf.inputs:
-            bsdf.inputs["Alpha"].default_value = 0.16
-        if "IOR" in bsdf.inputs:
-            bsdf.inputs["IOR"].default_value = 1.45
+        _set_bsdf_input(bsdf, ("Alpha",), 0.16)
+        _set_bsdf_input(bsdf, ("IOR",), 1.45)
         for attr, value in (("blend_method", "BLEND"), ("show_transparent_back", False),
                             ("use_backface_culling", True), ("surface_render_method", "BLENDED")):
             try:
@@ -588,16 +706,22 @@ def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim")
         return mat
     bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
     bsdf.inputs["Roughness"].default_value = rough
-    if "Metallic" in bsdf.inputs:
-        bsdf.inputs["Metallic"].default_value = 0.55 if kind == "metal" else 0.0
+    _set_bsdf_input(bsdf, ("Metallic",), MATERIAL_METALLIC.get(str(kind), 0.0))
+    if str(kind) in MATERIAL_COAT:
+        _set_bsdf_input(bsdf, ("Coat Weight", "Clearcoat"), MATERIAL_COAT[str(kind)])
+        _set_bsdf_input(bsdf, ("Coat Roughness", "Clearcoat Roughness"), 0.14)
+    if str(kind) == "fabric":
+        _set_bsdf_input(bsdf, ("Sheen Weight", "Sheen"), 0.45)
     if texture_dir is False:  # Explicit untextured export. None still uses built-in PBR.
         mat.diffuse_color = (*rgb, 1.0)
         return mat
-    pbr_kind = "plaster" if (role == "shell" and kind not in ("roof", "snow", "metal")) else kind
+    _keep_shell = ("roof", "snow", "metal", "wood", "brick", "marble", "concrete",
+                   "lacquer", "glazed_tile", "terracotta", "bronze", "gold")
+    pbr_kind = "plaster" if (role == "shell" and kind not in _keep_shell) else kind
     if apply_pbr(mat, pbr_kind, tint=rgb):
         mat.diffuse_color = (*rgb, 1.0)
         return mat
-    image = load_texture(texture_dir, "plaster" if role == "shell" and kind not in SHELL_KINDS else kind)
+    image = load_texture(texture_dir, "plaster" if role == "shell" and kind not in SHELL_KINDS and kind not in _keep_shell else kind)
     if image is not None:
         tex = nodes.new("ShaderNodeTexImage")
         tex.image = image
@@ -610,7 +734,7 @@ def _build_material_nodes(kind, texture_dir=None, name_prefix="SF", role="trim")
         links.new(tex.outputs["Color"], bump.inputs["Height"])
         links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
     mat.diffuse_color = (*rgb, 1.0)
-    add_surface_detail(mat, "plaster" if role == "shell" else kind, rough)
+    add_surface_detail(mat, "plaster" if role == "shell" and kind not in _keep_shell else kind, rough)
     return mat
 
 
@@ -1975,15 +2099,20 @@ def build_shell(shell, texture_dir=None, shell_index=0):
     openings = shell.get("openings") or []
     if style == "rustic":
         wall_kind = "wood"
+    elif style == "classical_cn":
+        wall_kind = "lacquer"
+    elif style == "modern":
+        wall_kind = "concrete" if shell_index % 2 == 0 else "plaster"
     elif style == "industrial":
         wall_kind = "plaster"
     else:
         wall_kind = "stone" if shell_index % 2 else "plaster"
-    roof = str(shell.get("roof") or "gable")
-    rise = max(0.2, float(shell.get("roof_rise") or 1.2))
+    roof = str(shell.get("roof") or ("flat" if style == "modern" else "gable"))
+    rise = max(0.2, float(shell.get("roof_rise") or (2.2 if style == "classical_cn" else 1.2)))
     rng = random.Random(png_seed(str(shell.get("source_id") or shell_index)))
     wall_mat = make_material(wall_kind, texture_dir, role="shell")
-    stone_mat = make_material("stone", texture_dir, role="shell")
+    slab_kind = "marble" if style == "classical_cn" else ("concrete" if style == "modern" else "stone")
+    stone_mat = make_material(slab_kind, texture_dir, role="shell")
     batches = {}
 
     def add_box(kind, item, role="trim"):
@@ -2009,14 +2138,17 @@ def build_shell(shell, texture_dir=None, shell_index=0):
         z += storey_h
 
     # ---- roof --------------------------------------------------------------
-    if roof == "flat":
+    if roof == "flat" or style == "modern":
+        flat_kind = "concrete" if style == "modern" else "stone"
         roof_obj = _cube_object("ROOF_flat", (width + 0.5, depth + 0.5, 0.2),
-                                (cx, cy, roof_z + 0.1), make_material("stone", texture_dir, role="trim"),
-                                "roof", "stone")
+                                (cx, cy, roof_z + 0.1), make_material(flat_kind, texture_dir, role="trim"),
+                                "roof", flat_kind)
         made.append(roof_obj)
     else:
-        roof_obj = make_roof_prism("ROOF_gable", cx, cy, width + 0.5, depth + 0.5,
-                                   roof_z, rise, "roof", texture_dir)
+        roof_kind = "glazed_tile" if style == "classical_cn" else "roof"
+        eave_pad = 1.4 if style == "classical_cn" else 0.5
+        roof_obj = make_roof_prism("ROOF_gable", cx, cy, width + eave_pad, depth + eave_pad,
+                                   roof_z, rise, roof_kind, texture_dir)
         made.append(roof_obj)
 
     # ---- facade components -------------------------------------------------
@@ -2039,17 +2171,18 @@ def build_shell(shell, texture_dir=None, shell_index=0):
         if is_door:
             for box in components.wall_light(style, wall, ow):
                 add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase + 0.0, along))
-            if rng.random() < 0.45:
-                for box in components.awning(style, ow, wall):
-                    add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
-            elif rng.random() < 0.35:
-                for box in components.shop_sign(style, ow, wall):
-                    add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
+            if style not in ("classical_cn", "modern"):
+                if rng.random() < 0.45:
+                    for box in components.awning(style, ow, wall):
+                        add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
+                elif rng.random() < 0.35:
+                    for box in components.shop_sign(style, ow, wall):
+                        add_box(box.get("kind") or "metal", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
         else:
-            if idx > 0 and style != "industrial" and rng.random() < 0.22:
+            if idx > 0 and style not in ("industrial", "classical_cn") and rng.random() < 0.22:
                 for box in components.balcony(style, ow, wall, seed):
                     add_box(box.get("kind") or "stone", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
-            if rng.random() < 0.18:
+            if style not in ("classical_cn", "modern") and rng.random() < 0.18:
                 for box in components.flower_box(style, ow, wall, seed):
                     add_box(box.get("kind") or "wood", _side_box(box, side, cx, cy, width, depth, wall, zbase, along))
             if style == "industrial" and rng.random() < 0.18:
@@ -2074,13 +2207,14 @@ def build_shell(shell, texture_dir=None, shell_index=0):
         z += storey_h
     for box in components.roof_details(style, width, depth, roof_z, rise, roof != "flat"):
         add_box(box.get("kind") or "roof", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
-    if style != "industrial" and roof != "flat":
+    if style not in ("industrial", "classical_cn", "modern") and roof != "flat":
         for box in components.chimney_stack(style, width, depth, roof_z, rise):
             add_box(box.get("kind") or "stone", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            for box in components.downpipe(total_h, u=sx * (width / 2 + 0.05), w=sy * (depth / 2 + 0.05)):
-                add_box(box.get("kind") or "metal", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
+    if style not in ("classical_cn", "modern"):
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for box in components.downpipe(total_h, u=sx * (width / 2 + 0.05), w=sy * (depth / 2 + 0.05)):
+                    add_box(box.get("kind") or "metal", _side_box(box, "foot", cx, cy, width, depth, wall, 0.0))
 
     # ---- batch the facade into a handful of meshes -------------------------
     # interior glow: a dark window at dusk reads as a hole; one warm point light
@@ -2882,7 +3016,7 @@ def build_single_mesh(spec, texture_dir=None, raw_path=None, use_texture=True):
         elif textured:
             # Keep native PBR. Never project a photo on top of baked textures.
             pass
-        elif mode == "project" and ref and os.path.isfile(ref):
+        elif mode == "project" and spec.get("allow_deprecated_project") and ref and os.path.isfile(ref):
             project_front_uv(obj, ref, oid)
         else:
             _apply_reference_material(obj, spec, texture_dir)
@@ -3751,12 +3885,230 @@ def mode_rerender(args):
     }
 
 
+def _smart_uv_unwrap(obj):
+    """Smart UV projection for arbitrary bare/sculpted meshes."""
+    if obj is None or obj.type != "MESH":
+        return False
+    try:
+        if not obj.data.uv_layers:
+            obj.data.uv_layers.new(name="UVMap")
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        obj.select_set(False)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("smart uv failed:", obj.name, exc)
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+        return ensure_metric_uv(obj)
+
+
+def _make_custom_retexture_material(kind: str, spec: dict, texture_dir=None):
+    """Build a standalone PBR material supporting preset, custom PBR folder, or explicit map files."""
+    mat = bpy.data.materials.new(name=f"SF_retex_{kind}")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = nodes.get("Principled BSDF")
+    if bsdf is None:
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        out = nodes.get("Material Output") or nodes.new("Material Output")
+        links.new(bsdf.outputs[0], out.inputs[0])
+
+    rgb = MATERIAL_RGB.get(kind, MATERIAL_RGB["stone"])
+    raw_tint = spec.get("tint")
+    if isinstance(raw_tint, str) and raw_tint.strip():
+        rgb = _hex_rgb_unit(raw_tint, rgb)
+    elif isinstance(raw_tint, (list, tuple)) and len(raw_tint) >= 3:
+        vals = [float(v) for v in raw_tint[:3]]
+        rgb = tuple(v / 255.0 if max(vals) > 1.0 else v for v in vals)
+    rough = float(spec.get("roughness") if spec.get("roughness") is not None else MATERIAL_ROUGH.get(kind, 0.72))
+    metallic = float(spec.get("metallic") if spec.get("metallic") is not None else MATERIAL_METALLIC.get(kind, 0.0))
+
+    if kind in ("water", "glass", "emissive", "shadow"):
+        return make_material(kind, texture_dir, name_prefix="SF_retex", role="trim")
+
+    bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
+    bsdf.inputs["Roughness"].default_value = rough
+    _set_bsdf_input(bsdf, ("Metallic",), metallic)
+    if kind in MATERIAL_COAT:
+        _set_bsdf_input(bsdf, ("Coat Weight", "Clearcoat"), MATERIAL_COAT[kind])
+        _set_bsdf_input(bsdf, ("Coat Roughness", "Clearcoat Roughness"), 0.14)
+    if kind == "fabric":
+        _set_bsdf_input(bsdf, ("Sheen Weight", "Sheen"), 0.45)
+
+    uv_scale = spec.get("uv_scale")
+    tint_strength = spec.get("tint_strength")
+    albedo_p = str(spec.get("albedo") or "").strip()
+    normal_p = str(spec.get("normal") or "").strip()
+    rough_p = str(spec.get("roughness_map") or spec.get("rough_map") or "").strip()
+    pbr_dir = str(spec.get("pbr_dir") or "").strip() or None
+
+    wired = False
+    if albedo_p and os.path.isfile(albedo_p):
+        coord = nodes.new("ShaderNodeTexCoord")
+        mapping = nodes.new("ShaderNodeMapping")
+        sc = float(uv_scale) if (uv_scale is not None and float(uv_scale) > 0) else 1.0
+        mapping.inputs["Scale"].default_value = (sc, sc, sc)
+        links.new(coord.outputs["UV"], mapping.inputs["Vector"])
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(albedo_p, check_existing=True)
+        links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
+        if raw_tint:
+            mix = nodes.new("ShaderNodeMixRGB")
+            mix.blend_type = "MULTIPLY"
+            mix.inputs["Fac"].default_value = float(0.45 if tint_strength is None else tint_strength)
+            mix.inputs["Color2"].default_value = (*rgb, 1.0)
+            links.new(tex.outputs["Color"], mix.inputs["Color1"])
+            links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        if rough_p and os.path.isfile(rough_p):
+            rtex = nodes.new("ShaderNodeTexImage")
+            rtex.image = bpy.data.images.load(rough_p, check_existing=True)
+            rtex.image.colorspace_settings.name = "Non-Color"
+            links.new(mapping.outputs["Vector"], rtex.inputs["Vector"])
+            links.new(rtex.outputs["Color"], bsdf.inputs["Roughness"])
+        if normal_p and os.path.isfile(normal_p):
+            ntex = nodes.new("ShaderNodeTexImage")
+            ntex.image = bpy.data.images.load(normal_p, check_existing=True)
+            ntex.image.colorspace_settings.name = "Non-Color"
+            links.new(mapping.outputs["Vector"], ntex.inputs["Vector"])
+            nmap = nodes.new("ShaderNodeNormalMap")
+            links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+            links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+        wired = True
+    else:
+        use_tint = rgb if (raw_tint is not None or not pbr_dir) else None
+        wired = apply_pbr(mat, kind, tint=use_tint, custom_dir=pbr_dir,
+                          uv_scale=uv_scale, tint_strength=tint_strength)
+        if not wired:
+            img = load_texture(texture_dir, kind)
+            if img is not None:
+                tex = nodes.new("ShaderNodeTexImage")
+                tex.image = img
+                links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+                bump = nodes.new("ShaderNodeBump")
+                bump.inputs["Strength"].default_value = 0.22
+                links.new(tex.outputs["Color"], bump.inputs["Height"])
+                links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+                wired = True
+            else:
+                add_surface_detail(mat, kind, rough)
+
+    mat.diffuse_color = (*rgb, 1.0)
+    if float(spec.get("wear", 0.75)) > 0.02:
+        _add_vertex_wear(mat)
+    return mat
+
+
+def mode_retexture(args):
+    """Apply clean UVs + CC0/custom PBR textures + AO wear to any bare mesh with 0 GPU."""
+    started = time.time()
+    spec = read_json(args["spec"])
+    src = str(spec.get("src") or args.get("raw") or "")
+    if not src or not os.path.isfile(src):
+        raise RuntimeError("待贴图网格不存在：" + src)
+    oid = str(spec.get("id") or os.path.splitext(os.path.basename(src))[0] or "retextured")
+    kind = str(spec.get("material") or "stone").strip().lower()
+    uv_mode = str(spec.get("uv_mode") or "metric").strip().lower()
+    wear = max(0.0, min(1.0, float(spec.get("wear", 0.75))))
+    texture_dir = args.get("textures")
+
+    reset_scene()
+    obj = import_mesh_any(src, "SF_" + safe_name(oid), weld=False)
+    _shade_smooth(obj)
+    if spec.get("target_size"):
+        normalise_to_size(obj, spec["target_size"])
+    if not spec.get("keep_position"):
+        lo, hi = scene_bounds([obj])
+        obj.location -= Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Generate clean UV coordinates unless caller preserves existing UVs
+    if uv_mode == "smart":
+        _smart_uv_unwrap(obj)
+    elif uv_mode == "keep":
+        if not obj.data.uv_layers:
+            ensure_metric_uv(obj)
+    else:
+        ensure_metric_uv(obj)
+
+    mat = _make_custom_retexture_material(kind, spec, texture_dir=texture_dir)
+    assign_material(obj, mat)
+    if wear > 0.02 and kind not in ("glass", "water", "emissive", "shadow"):
+        apply_aging(obj, wear)
+
+    # Pack images so the exported .glb is 100% self-contained
+    try:
+        bpy.ops.file.pack_all()
+    except Exception:
+        pass
+
+    obj["sf_id"] = oid
+    obj["sf_label"] = spec.get("label") or oid
+    obj["sf_pbr"] = True
+
+    preview = None
+    if args.get("preview"):
+        lo, hi = scene_bounds([obj])
+        scale = max((hi - lo).length, 1e-4)
+        center = (lo + hi) * 0.5
+        half = (hi - lo) / (2 * scale)
+        direction = Vector((1.15, -2.0, 0.92)).normalized()
+        hfov = math.radians(42)
+        vfov = 2 * math.atan(math.tan(hfov / 2) * 540 / 720)
+        distance = scale * _fit_distance(Vector((0, 0, 0)), direction, 0.5,
+                                         hfov, vfov, -half, half, 0.8)
+        make_camera_and_lights((lo, hi), {"position": center + direction * distance,
+                                          "look_at": center, "lock": True}, fov=42, mode="model")
+        bpy.context.scene.camera.data.clip_start = min(0.05, scale * 0.01)
+        setup_render(args["preview"], 720, 540, "model", "EEVEE")
+        render_to(args["preview"])
+        preview = args["preview"]
+
+    out_dir = args.get("out-dir") or os.path.dirname(src) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = safe_name(spec.get("out_name") or oid)
+    glb = os.path.join(out_dir, out_name + ".glb")
+    export_glb(glb, [obj])
+    fbx = ""
+    if args.get("fbx") or spec.get("export_fbx"):
+        fbx = os.path.join(out_dir, out_name + ".fbx")
+        export_fbx(fbx, [obj])
+    dims = [round(float(v), 3) for v in obj.dimensions]
+    return {
+        "mode": "retexture",
+        "id": oid,
+        "material": kind,
+        "uv_mode": uv_mode,
+        "glb": glb,
+        "fbx": fbx,
+        "preview": preview,
+        "faces": len(obj.data.polygons),
+        "verts": len(obj.data.vertices),
+        "dims": dims,
+        "textured": _has_image_texture(obj),
+        "seconds": round(time.time() - started, 2),
+    }
+
+
 def main():
     args = parse_args()
     mode = str(args.get("mode") or "blockout")
     modes = {"blockout": mode_blockout, "model": mode_single,
              "part": mode_single, "integrate": mode_integrate,
-             "rerender": mode_rerender}
+             "rerender": mode_rerender, "retexture": mode_retexture}
     fn = modes.get(mode)
     if fn is None:
         report({"ok": False, "mode": mode, "error": "unknown mode: " + mode})

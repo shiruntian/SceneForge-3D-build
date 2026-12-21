@@ -2,7 +2,7 @@
 
 服务器名：`sceneforge-mcp`（支持 Stdio `python -m scene_forge.mcp_server` 与 Streamable HTTP `POST /mcp`）。
 
-## 一、全部 26 个 MCP 工具
+## 一、全部 27 个 MCP 工具
 
 | 分组 | 工具名 | 核心作用 | 是否回传视觉图 |
 |---|---|---|---|
@@ -25,13 +25,14 @@
 | 第 2 步 布局白模 | `sf_shell_patch` | 细粒度修改参数化建筑外壳（`storeys` / `roof` / `roof_rise` / `style` / `openings`） | 否 |
 | 第 2 步 布局白模 | `sf_camera_set` | 设置并锁定机位（`position` / `look_at` / `fov` / `lock=true`） | 否 |
 | 第 3 步 预检与模型 | `sf_preflight` | 按 provider、hero、use_catalog、model_ids 核对来源和成本 | 否 |
-| 第 3 步 预检与模型 | `sf_asset_catalog` | 搜索 192 通用库（`search`）、查统计（`stats`）或拉取 Poly Haven / Grab3D CC0（`fetch_cc0`） | 可选 |
+| 第 3 步 预检与模型 | `sf_asset_catalog` | 搜索 192 通用库（`search`）、查统计（`stats`）、拉取 Poly Haven / Grab3D CC0 模型（`fetch_cc0`）或拉取 Poly Haven CC0 PBR 实拍贴图包（`list_pbr` / `fetch_pbr`，0 显存） | 可选 |
 | 第 3 步 预检与模型 | `sf_step3_build` | 替换白块为真实 3D 模型（支持 `model_ids` 局部重磨、`hero` 开关、`faces`、`use_catalog`、`force_ai`） | 同步时是 |
 | 第 3 步 预检与模型 | `sf_model_import` | 导入外部高精 GLB/FBX/OBJ 到指定对象槽位并保留原生 PBR 材质 | **是** |
+| 零显存 PBR 贴图 | `sf_model_retexture` | **零显存裸模上 PBR 材质（~3 秒）**：为工程内 `model_id` 或任意本地裸模自动展 UV（`metric`/`smart`）、绑定内置/Poly Haven CC0/自定义 PBR 贴图与 AO 做旧，导出自包含 PBR GLB/FBX | **是** |
 | 单体模型工坊 | `sf_single_model_build` | 独立生成 GLB。auto 仅复用或程序化，ref_image 须显式指定 AI provider | 同步时是 |
 | 第 4 步 细节零件 | `sf_step4_parts` | 零件清单管理与建模（`plan` / `add` / `update` / `delete` / `build` / `regenerate`） | 否 |
 | 第 5 步 融合打磨 | `sf_step5_integrate` | `mode="integrate"` 全量融合导出；`mode="rerender"` 基于已有 `scene.blend` 秒级微调曝光/镜头/时段/太阳角/天空色 | **是** |
-| 第 6 步 体检落地 | `sf_step6_deliver` | `audit` 100 分交付体检与许可清单、`prepare_ue` / `launch_ue` / `refresh_ue`、`open_blender` | 否 |
+| 第 6 步 体检落地 | `sf_step6_deliver` | `audit` 100 分交付体检与许可清单、`export_package`（Unity/Godot/WebGL/Universal 开箱交付包）、`prepare_ue` / `launch_ue` / `refresh_ue`、`open_blender` | 否 |
 
 ## 二、MCP 资源（Resources）
 

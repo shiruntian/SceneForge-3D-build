@@ -30,6 +30,17 @@ MATERIAL_RGB = {
     "sand": [0.68, 0.58, 0.43],
     "foliage": [0.16, 0.30, 0.15],
     "tile": [0.45, 0.45, 0.43],
+    "brick": [0.48, 0.21, 0.16],
+    "marble": [0.86, 0.85, 0.82],
+    "bronze": [0.32, 0.25, 0.16],
+    "gold": [0.82, 0.64, 0.22],
+    "lacquer": [0.46, 0.09, 0.08],
+    "glazed_tile": [0.76, 0.56, 0.14],
+    "terracotta": [0.58, 0.29, 0.19],
+    "concrete": [0.56, 0.57, 0.56],
+    "fabric": [0.48, 0.34, 0.26],
+    "water": [0.10, 0.26, 0.34],
+    "emissive": [1.0, 0.78, 0.45],
 }
 
 
@@ -2068,13 +2079,38 @@ def _ground_material(project, layout: dict) -> str:
     if any(k in text for k in ("雪地", "积雪", "雪原", "雪景", "厚雪", "白雪", "地面覆雪",
                                "snow-covered", "snowy ground", "snowfield")):
         return "snow"
-    if explicit in ("snow", "moss", "grass", "sand", "concrete", "asphalt", "water", "road", "paving"):
+    if explicit in ("snow", "moss", "grass", "sand", "concrete", "asphalt", "water",
+                    "road", "paving", "marble", "tile", "brick", "stone", "wood"):
         return explicit
+    if any(k in text for k in ("故宫", "紫禁城", "太和殿", "宫殿", "四合院", "广场", "寺庙", "宗祠", "古建")):
+        return "tile"
     if any(k in text for k in ("草", "林", "forest", "moss", "苔")):
         return "moss"
     if any(k in text for k in ("沙", "desert", "荒漠", "土")):
         return "sand"
     return "concrete"
+
+
+def _default_skip_street_furniture(project, layout: dict) -> bool:
+    """Skip Western street furniture (wooden barrels, road bollards, European lamps)
+    for Chinese classical architecture, modern curtain-wall buildings, and interiors."""
+    style = str((layout or {}).get("style") or "").strip().lower()
+    if not style:
+        shells = (layout or {}).get("shells") or ([(layout or {})["shell"]] if (layout or {}).get("shell") else [])
+        if shells:
+            style = str(shells[0].get("style") or "").strip().lower()
+    if style in ("classical_cn", "modern"):
+        return True
+    text = " ".join([
+        str((project.data or {}).get("description") or ""),
+        str((layout or {}).get("title") or ""),
+    ]).lower()
+    from . import components as comp_mod
+    if comp_mod.style_for(text, fallback="") in ("classical_cn", "modern"):
+        return True
+    if any(k in text for k in ("室内", "客厅", "卧室", "展厅", "书房", "interior", "living room", "gallery")):
+        return True
+    return False
 
 
 def _mix_hex(a: str, b: str, t: float) -> str:
@@ -2343,7 +2379,11 @@ def run_step5(project, settings, params, job) -> dict:
         # smaller than the planned shell, see sf_core.normalise_to_size doc
         "hero_fill": float(cfg.get("hero_fill") or 1.25),
         "skip_dressing": _flag(cfg, "skip_dressing", False),
-        "skip_street_furniture": _flag(cfg, "skip_street_furniture", False),
+        "skip_street_furniture": _flag(
+            cfg,
+            "skip_street_furniture",
+            _default_skip_street_furniture(project, layout),
+        ),
         # prebuilt species meshes are indexed by botanical bucket, so a cedar
         # grove and a fir grove no longer share one procedural cone
         "objects": _objects_with_prototypes(
@@ -2516,9 +2556,11 @@ def build_engine_manifest(project, settings, cfg: dict) -> dict:
 
 
 def _kind_for_label(label, materials) -> str:
-    text = " ".join(str(x) for x in [label] + list(materials or []))
-    for kind in ("metal", "wood", "foliage", "moss", "sand", "plaster", "tile", "stone"):
-        if kind in text.lower():
+    text = " ".join(str(x) for x in [label] + list(materials or [])).lower()
+    for kind in ("glazed_tile", "lacquer", "terracotta", "marble", "bronze", "gold",
+                 "brick", "concrete", "fabric", "emissive", "water",
+                 "metal", "wood", "foliage", "moss", "sand", "plaster", "tile", "stone"):
+        if kind in text:
             return kind
     return "stone"
 
@@ -2615,6 +2657,160 @@ def refresh_engine(project, settings) -> dict:
             project.add_problem(6, "unreal", f"未落位：{obj.get('label') or obj.get('id')}")
         project.save()
     return project.data.get("engine") or {}
+
+
+def retexture_model(project, settings: dict, params: dict, job=None) -> dict:
+    """Apply clean UVs + CC0/custom PBR maps + AO wear to any bare mesh (0 GPU, ~3s).
+
+    Works in two modes:
+      1. Project model mode (``model_id`` set, e.g. ``o01``, ``p01``, or ``hero``):
+         updates the asset in-place with PBR textures + fresh preview and invalidates step 5.
+      2. Standalone mesh mode (``mesh_path`` set): takes any local GLB/FBX/OBJ/STL,
+         writes PBR-textured GLB (+ optional FBX) + preview into ``out_dir``.
+    """
+    log = log_fn(job) if job is not None else (lambda _m: None)
+    params = dict(params or {})
+    material = str(params.get("material") or "stone").strip().lower()
+    uv_mode = str(params.get("uv_mode") or "metric").strip().lower()
+    wear = float(params.get("wear") if params.get("wear") is not None else 0.75)
+    pbr_dir = str(params.get("pbr_dir") or "").strip()
+
+    # Optional on-demand Poly Haven CC0 PBR fetch if requested
+    if not pbr_dir and params.get("fetch_pbr"):
+        from . import asset_fetch
+        fetched = asset_fetch.fetch_pbr_texture(
+            str(params.get("pbr_name") or material),
+            slug=str(params.get("pbr_slug") or "") or None,
+            res=str(params.get("pbr_res") or "1k"),
+            log=log,
+        )
+        pbr_dir = str(fetched.get("dir") or "")
+
+    model_id = str(params.get("model_id") or "").strip()
+    mesh_path = str(params.get("mesh_path") or "").strip()
+    record = None
+    record_kind = ""
+    if project is not None and model_id:
+        if model_id == "hero":
+            hero = project.data.get("hero") or {}
+            if hero.get("file"):
+                record = hero
+                record_kind = "hero"
+                mesh_path = str(project.abs(hero["file"]))
+        else:
+            for m in project.data.get("models") or []:
+                if str(m.get("id")) == model_id and m.get("file"):
+                    record = m
+                    record_kind = "model"
+                    mesh_path = str(project.abs(m["file"]))
+                    break
+            if record is None:
+                for p in project.data.get("parts") or []:
+                    if str(p.get("id")) == model_id and p.get("file"):
+                        record = p
+                        record_kind = "part"
+                        mesh_path = str(project.abs(p["file"]))
+                        break
+        if record is None:
+            raise ValueError(f"工程内找不到模型/零件：{model_id}")
+
+    src_path = Path(mesh_path)
+    if not mesh_path or not src_path.is_file():
+        raise ValueError(f"找不到待重赋材质的网格文件：{mesh_path}")
+
+    oid = model_id or str(params.get("id") or src_path.stem or "retextured")
+    if project is not None and record is not None:
+        out_dir = src_path.parent
+        preview_path = out_dir / "preview.jpg"
+        tex_dir = ensure_textures(project)
+    else:
+        default_dir = (project.dir("models/retextured") / oid) if project is not None else (src_path.parent / (src_path.stem + "_pbr"))
+        out_dir = Path(str(params.get("out_dir") or default_dir))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        preview_path = out_dir / f"{oid}_preview.jpg"
+        tex_dir = ensure_textures(project) if project is not None else None
+
+    spec = {
+        "id": oid,
+        "out_name": src_path.stem if record is not None else oid,
+        "src": str(src_path),
+        "label": str(params.get("label") or (record.get("label") or record.get("name") if record else oid)),
+        "material": material,
+        "uv_mode": uv_mode,
+        "wear": wear,
+        "uv_scale": params.get("uv_scale"),
+        "tint": params.get("tint"),
+        "tint_strength": params.get("tint_strength"),
+        "roughness": params.get("roughness"),
+        "metallic": params.get("metallic"),
+        "pbr_dir": pbr_dir,
+        "albedo": str(params.get("albedo") or ""),
+        "normal": str(params.get("normal") or ""),
+        "roughness_map": str(params.get("roughness_map") or ""),
+        "target_size": params.get("target_size"),
+        "keep_position": bool(params.get("keep_position", False)),
+        "export_fbx": bool(params.get("export_fbx", False)),
+    }
+    spec_path = out_dir / "_retexture_spec.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    b_args = {
+        "spec": str(spec_path),
+        "out-dir": str(out_dir),
+        "preview": str(preview_path),
+        "fbx": bool(params.get("export_fbx", False)),
+    }
+    if tex_dir:
+        b_args["textures"] = tex_dir
+    log(f"PBR 重赋材质：{oid} → material={material}, uv={uv_mode}")
+    res = blender_mod.run(settings, "retexture", b_args, timeout=300, log=log)
+
+    if project is not None and record is not None:
+        record["file"] = project.rel(Path(res["glb"]))
+        if res.get("preview") and Path(res["preview"]).is_file():
+            record["preview"] = project.rel(Path(res["preview"]))
+        record["material"] = material
+        record["textured"] = True
+        record["retextured_at"] = time.time()
+        record["provider"] = record.get("provider") or "retextured"
+        project.log(3 if record_kind != "part" else 4,
+                    f"PBR 重赋材质完成：{oid}（{material} / {uv_mode} · {res.get('seconds')}s）")
+        project.invalidate_from(4 if record_kind == "part" else 3)
+        project.save()
+
+    return {
+        "ok": True,
+        "id": oid,
+        "material": material,
+        "uv_mode": uv_mode,
+        "glb": res.get("glb") or "",
+        "fbx": res.get("fbx") or "",
+        "preview": res.get("preview") or "",
+        "faces": res.get("faces"),
+        "verts": res.get("verts"),
+        "dims": res.get("dims"),
+        "textured": bool(res.get("textured", True)),
+        "seconds": res.get("seconds"),
+    }
+
+
+def export_scene_package(project, settings: dict, target: str = "universal",
+                         params: dict | None = None, job=None) -> dict:
+    """Export the integrated scene as a drop-in Unity / Godot / WebGL / Universal bundle."""
+    from .providers import exporter
+    log = log_fn(job) if job is not None else (lambda _m: None)
+    res = exporter.export_package(project, settings, target=target, params=params, log=log)
+    exports = project.data.setdefault("exports", {})
+    exports[res["target"]] = {
+        "target": res["target"],
+        "rel_dir": res["rel_dir"],
+        "files": res["files"],
+        "object_count": res["object_count"],
+        "exported_at": time.time(),
+    }
+    project.log(6, f"多引擎导出完成（{res['target']}）：{res['rel_dir']}")
+    project.save()
+    return res
 
 
 # ------------------------------------------------------------------- helpers

@@ -48,7 +48,7 @@ def run(settings: dict, mode: str, args: dict, timeout: int = 1200, log=lambda m
     started = time.time()
     env = os.environ.copy()
     # scene and model previews want EEVEE; the blockout stays on Workbench speed
-    if mode in ("integrate", "model", "part") and not env.get("SF_RENDER_ENGINE"):
+    if mode in ("integrate", "model", "part", "retexture", "rerender") and not env.get("SF_RENDER_ENGINE"):
         env["SF_RENDER_ENGINE"] = "EEVEE"
     for key, value in (args.get("env") or {}).items():
         if value is not None:

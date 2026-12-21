@@ -1092,6 +1092,69 @@ def test_upgrade_regressions() -> None:
           and slab_test[2]["size"][2] <= 0.4
           and slab_test[3]["size"][1] <= 0.2)
 
+    # 13. New classical_cn & modern architectural styles + auto skip_street_furniture
+    check("style_for detects classical_cn & modern without breaking legacy styles",
+          components.style_for("北京故宫太和殿广场") == "classical_cn"
+          and components.style_for("现代玻璃幕墙美术馆") == "modern"
+          and components.style_for("赛博夜市街角") == "industrial"
+          and components.style_for("雪山脚下的木屋") == "rustic"
+          and components.style_for("城里的老街") == "townhouse")
+    cn_roof = components.roof_details("classical_cn", 16.0, 10.0, 7.0, 2.5, True)
+    check("classical_cn roof has glazed flying eaves & chiwen and NO western chimney/dormer",
+          any("琉璃飞檐" in b["label"] for b in cn_roof)
+          and any("正脊吻兽" in b["label"] for b in cn_roof)
+          and not any("烟囱" in b["label"] or "老虎窗" in b["label"] for b in cn_roof)
+          and components.chimney_stack("classical_cn", 16, 10, 7, 2.5) == [])
+    cn_plinth = components.plinth("classical_cn", 16.0, 10.0)
+    cn_cols = components.pilasters("classical_cn", 16.0, 10.0, 7.0, 0.0)
+    check("classical_cn has marble xumizuo plinth + vermilion colonnade & dougong",
+          any("须弥座" in b["label"] for b in cn_plinth)
+          and any("朱红檐柱" in b["label"] for b in cn_cols)
+          and any("斗拱" in b["label"] for b in cn_cols))
+    mod_roof = components.roof_details("modern", 14.0, 10.0, 9.0, 1.0, True)
+    check("modern roof has parapet + skylight and NO western chimney",
+          any("女儿墙" in b["label"] for b in mod_roof)
+          and any("采光天窗" in b["label"] for b in mod_roof)
+          and components.chimney_stack("modern", 14, 10, 9, 1.0) == [])
+    check("skip_street_furniture auto-enables for classical_cn, modern, and interiors",
+          pipeline._default_skip_street_furniture(types.SimpleNamespace(data={"description": "故宫太和殿"}), {"style": "classical_cn"}) is True
+          and pipeline._default_skip_street_furniture(types.SimpleNamespace(data={"description": "现代玻璃幕墙展馆"}), {"style": "modern"}) is True
+          and pipeline._default_skip_street_furniture(types.SimpleNamespace(data={"description": "欧式小镇老街"}), {"style": "townhouse"}) is False)
+
+    # 14. Expanded calibrated PBR material sets + Poly Haven CC0 PBR registry
+    from scene_forge import asset_fetch
+    check("planner.MATERIALS includes architectural PBR presets",
+          {"brick", "marble", "bronze", "gold", "lacquer", "glazed_tile", "terracotta", "concrete", "fabric", "emissive"}.issubset(planner.MATERIALS))
+    pbr_list = asset_fetch.list_pbr_sources()
+    check("asset_fetch lists curated CC0 PBR texture sources",
+          pbr_list["total"] >= 16 and any(i["name"] == "marble" for i in pbr_list["items"]))
+
+    # 15. Multi-engine exporter (unity / godot / webgl / universal)
+    from scene_forge.providers import exporter
+    tmp_exp = Path(tempfile.mkdtemp(prefix="sf-exp-"))
+    try:
+        ep = store.Project.create("多引擎导出测试", "故宫太和殿广场", root=tmp_exp)
+        integ = ep.dir("integrated")
+        (integ / "scene.glb").write_bytes(b"glTF" + b"\x00" * 128)
+        (integ / "scene.fbx").write_bytes(b"Kaydara FBX" + b"\x00" * 128)
+        (integ / "integrated_manifest.json").write_text(json.dumps({
+            "objects": [{"id": "o01", "label": "太和殿", "kind": "shell", "faces": 4200, "materials": ["SF_lacquer"], "location": [0, 8, 4], "dimensions": [20, 12, 10]}],
+            "camera": {"position": [0, -24, 4], "look_at": [0, 8, 6], "fov": 45},
+        }, ensure_ascii=False), encoding="utf-8")
+        ep.data["integrated"] = {"glb": "integrated/scene.glb", "fbx": "integrated/scene.fbx", "manifest": "integrated/integrated_manifest.json"}
+        ep.save()
+        u_res = exporter.export_package(ep, cfgmod.load_settings(), target="unity")
+        g_res = exporter.export_package(ep, cfgmod.load_settings(), target="godot")
+        w_res = exporter.export_package(ep, cfgmod.load_settings(), target="webgl")
+        check("exporter generates Unity C# importer + FBX/GLB + manifest",
+              u_res["ok"] and Path(u_res["entry_script"]).is_file() and "SceneForgeImporter" in Path(u_res["entry_script"]).read_text("utf-8"))
+        check("exporter generates Godot 4 EditorScript + GLB + Y-up RH manifest",
+              g_res["ok"] and Path(g_res["entry_script"]).is_file() and "EditorScript" in Path(g_res["entry_script"]).read_text("utf-8"))
+        check("exporter generates standalone WebGL preview.html",
+              w_res["ok"] and Path(w_res["entry_script"]).is_file() and "model-viewer" in Path(w_res["entry_script"]).read_text("utf-8"))
+    finally:
+        shutil.rmtree(tmp_exp, ignore_errors=True)
+
 
 def main() -> int:
     test_naming()
